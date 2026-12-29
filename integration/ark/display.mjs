@@ -151,10 +151,11 @@ try {
         if (!url.pathname.startsWith('/static/')) return route.abort();
         try { await route.fulfill({ path: 'public' + url.pathname }); } catch { await route.abort(); }
     });
-    let resize;
+    let notifyResize;
+    const resize = new Promise(resolve => { notifyResize = resolve; });
     await page.routeWebSocket('ws://board.test/screen/ws', ws => {
         ws.onMessage(async raw => {
-            if (raw.startsWith('ark-size:')) { resize = raw; return; }
+            if (raw.startsWith('ark-size:')) { notifyResize(raw); return; }
             const config = JSON.parse(raw);
             if (!config.protocol_transport) return;
             assert.equal(config.protocol_transport, 'webrtc');
@@ -164,9 +165,16 @@ try {
                 canvas.width = 960;
                 canvas.height = 540;
                 const ctx = canvas.getContext('2d');
-                ctx.fillStyle = '#23444a';
-                setInterval(() => ctx.fillRect(0, 0, 960, 540), 80);
-                pc.addTrack(canvas.captureStream(12).getVideoTracks()[0]);
+                let tick = 0;
+                setInterval(() => {
+                    ctx.fillStyle = '#23444a';
+                    ctx.fillRect(0, 0, 960, 540);
+                    ctx.fillStyle = '#70c6bf';
+                    ctx.fillRect((tick++ * 8) % 900, 40, 60, 60);
+                }, 80);
+                const track = canvas.captureStream(12).getVideoTracks()[0];
+                track.contentHint = 'detail';
+                pc.addTrack(track);
                 await pc.setRemoteDescription({ type: 'offer', sdp: offer });
                 await pc.setLocalDescription(await pc.createAnswer());
                 if (pc.iceGatheringState !== 'complete') await new Promise(resolve => {
@@ -182,16 +190,25 @@ try {
         assert(await page.evaluate(() => !isSecureContext && typeof VideoDecoder === 'undefined'));
         await page.waitForFunction(() => {
             const video = document.querySelector('#ark-video');
-            return video?.currentTime > 0 && video.videoWidth === 960 && video.videoHeight === 540;
+            return video?.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0 &&
+                document.querySelector('#ark-display [role=status]').textContent === `${video.videoWidth} × ${video.videoHeight}`;
         });
-        assert.equal(await page.locator('#ark-display [role=status]').textContent(), '960 × 540');
+        const frame = await page.locator('#ark-video').evaluate(async video => {
+            await new Promise(resolve => video.requestVideoFrameCallback(resolve));
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(video, 0, 0, 100, 100);
+            return { width: video.videoWidth, height: video.videoHeight, rgb: [...ctx.getImageData(50, 50, 1, 1).data].slice(0, 3) };
+        });
+        console.log('实际解码画面', frame);
+        assert(Math.abs(frame.width / frame.height - 16 / 9) < 0.02);
+        assert(frame.rgb.every((value, i) => Math.abs(value - [35, 68, 74][i]) < 12));
         assert.deepEqual(await page.locator('#input-surface').boundingBox(), await page.locator('#ark-video').boundingBox());
         await page.screenshot({ path: `${output}/http-webrtc.png` });
         await page.locator('#ark-display summary').click();
         await page.locator('#ark-display input').first().press('ArrowRight');
         await page.waitForFunction(() => document.querySelector('#screen-container').hasAttribute('data-switching'));
-        await page.waitForTimeout(100);
-        assert.equal(resize, 'ark-size:958x540');
+        assert.equal(await Promise.race([resize, new Promise(resolve => setTimeout(resolve, 2000))]), 'ark-size:958x540');
     } catch (e) {
         await page.screenshot({ path: `${output}/failure-http.png` });
         throw e;
