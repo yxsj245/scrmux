@@ -145,7 +145,7 @@ async function cleanup() {
 }
 
 // ================= 4. WebSocket + WebCodecs 模式 =================
-async function startWebSocketMode(url, videoCodec, audioCodec = 'opus', shareToken) {
+async function startWebSocketMode(url, videoCodec, audioCodec = 'opus', shareToken, ark) {
   await cleanup();
 
   ws = new WebSocket(url);
@@ -163,6 +163,7 @@ async function startWebSocketMode(url, videoCodec, audioCodec = 'opus', shareTok
     });
     videoDecoder.configure({
       codec: resolveVideoCodec(videoCodec),
+      ...(ark ? { hardwareAcceleration: 'prefer-hardware' } : {}),
       optimizeForLatency: true
     });
   } catch (err) {
@@ -400,7 +401,7 @@ self.onmessage = async (e) => {
       const params = new URLSearchParams({ transport_for: session_id });
       const path = shareToken ? '/shared/screen/ws' : '/screen/ws';
       const url = `${protocol}//${self.location.host}${path}?${params}`;
-      await startWebSocketMode(url, video_codec, audio_codec, shareToken);
+      await startWebSocketMode(url, video_codec, audio_codec, shareToken, msg.ark);
       break;
     }
 

@@ -38,6 +38,16 @@ func (da *ScrcpyDriver) convertVideoFrame() {
 
 		// check if it's a session packet (MSB == 1)
 		if (headerBuf[0] & 0x80) != 0 {
+			if da.ark != nil && binary.BigEndian.Uint32(headerBuf[:4]) == 0xffffffff {
+				if n := binary.BigEndian.Uint32(headerBuf[8:]); n > 0 && n <= 1024 {
+					message := make([]byte, n)
+					if _, err := io.ReadFull(da.videoConn, message); err == nil {
+						reason := string(message)
+						da.ark.failure.Store(&reason)
+					}
+				}
+				return
+			}
 			av1Config = nil
 			av1ConfigPending = false
 			width := binary.BigEndian.Uint32(headerBuf[4:8])
@@ -54,7 +64,12 @@ func (da *ScrcpyDriver) convertVideoFrame() {
 					log.Printf("硬编画面尺寸无效：%v", err)
 					return
 				}
-				da.arkGeo.Store(geometry)
+				da.cacheMutex.Lock()
+				da.LastSPS, da.LastPPS, da.LastIDR = nil, nil, nil
+				da.cacheMutex.Unlock()
+				if want := da.ark.requested.Load(); want == nil || *geometry == *want {
+					da.arkGeo.Store(geometry)
+				}
 				width = geometry.width
 				height = geometry.height
 				log.Printf("MPP 主屏幕 %d×%d，触控 %d×%d", geometry.width, geometry.height, geometry.touchWidth, geometry.touchHeight)

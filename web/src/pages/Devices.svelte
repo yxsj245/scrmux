@@ -14,6 +14,31 @@
   import { i18n } from "../lib/stores/i18n.svelte";
 
   let addMenuOpen = $state(false);
+  let player: HTMLDivElement;
+  let streamUrl = $state("");
+  let fullscreenFailed = $state(false);
+
+  async function enterFullscreen() {
+    try {
+      await player.requestFullscreen({ navigationUI: "hide" });
+      fullscreenFailed = false;
+    } catch {
+      fullscreenFailed = true;
+    }
+  }
+
+  function closePlayer() {
+    if (document.fullscreenElement === player) void document.exitFullscreen();
+    streamUrl = "";
+    fullscreenFailed = false;
+  }
+
+  function handlePlayerMessage(event: MessageEvent) {
+    if (!streamUrl || event.origin !== location.origin ||
+        event.source !== player.querySelector("iframe")?.contentWindow) return;
+    if (event.data === "ark-close") closePlayer();
+    if (event.data === "ark-fullscreen") void enterFullscreen();
+  }
   let addMenuWrap: HTMLDivElement | undefined = $state();
 
   // 添加设备弹窗状态
@@ -74,6 +99,12 @@
       device.device_type,
     );
     const url = buildStreamUrl(device, status, combined);
+    if (device.ark_adaptive) {
+      streamUrl = url;
+      player.hidden = false;
+      void enterFullscreen();
+      return;
+    }
     toast.show(status?.streaming ? "正在加入串流..." : "正在启动串流...");
     window.open(url, "_blank", "noopener,noreferrer");
   }
@@ -112,7 +143,19 @@
   }
 </script>
 
-<svelte:window onclick={handleWindowClick} />
+<svelte:window onclick={handleWindowClick} onmessage={handlePlayerMessage} />
+
+<div bind:this={player} class="ark-player" hidden={!streamUrl}>
+  {#if streamUrl}
+    <iframe title="方舟串流" src={streamUrl} allow="fullscreen; autoplay; clipboard-read; clipboard-write"></iframe>
+    {#if fullscreenFailed}
+      <button class="retry" onclick={enterFullscreen}>全屏申请失败，点击重试</button>
+    {/if}
+    <button class="leave" title="退出串流" aria-label="退出串流" onclick={closePlayer}>
+      <span class="icon" aria-hidden="true">close</span>
+    </button>
+  {/if}
+</div>
 
 <section class="page">
   <header class="page-header">
@@ -267,7 +310,7 @@
         <DeviceCard
           {device}
           status={devicesStore.streamingMap.get(device.device_uuid)}
-          configSummary={configStore.formatConfigSummary(
+          configSummary={device.ark_adaptive ? `${configStore.getMergedConfig(device.device_uuid, device.device_type).combined.video_bit_rate ?? 8} Mbps` : configStore.formatConfigSummary(
             device.device_uuid,
             device.device_type,
           )}
@@ -371,6 +414,14 @@
 </Modal>
 
 <style>
+  .ark-player { position: fixed; inset: 0; z-index: 10000; background: black; }
+  .ark-player iframe { display: block; width: 100%; height: 100%; border: 0; }
+  .ark-player button {
+    position: absolute; top: max(6px, env(safe-area-inset-top)); min-height: 44px;
+    background: rgb(20 23 27 / 85%); color: white; border: 0; border-radius: 8px;
+  }
+  .leave { right: max(6px, env(safe-area-inset-right)); width: 44px; display: grid; place-items: center; }
+  .retry { left: 50%; transform: translateX(-50%); padding: 0 12px; font-size: 13px; }
   .page {
     display: flex;
     flex-direction: column;

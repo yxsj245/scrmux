@@ -314,59 +314,34 @@ body::before {
    手机横屏全屏：避让挖孔安全区、保持画布比例并隐藏默认主题装饰
    ========================================================================= */
 
-#safe-start {
+#screen-container.scrmux-phone-stretch { background: black; }
+#screen-container.scrmux-phone-stretch :is(#canvas-2d, #canvas-sr, #input-surface) {
     position: absolute;
-    inset: 0;
-    z-index: 9999;
-    display: grid;
-    place-content: center;
-    justify-items: center;
-    gap: 12px;
-    padding: 16px;
-    overflow: auto;
-    background: #12151a;
-    color: white;
-    text-align: center;
+    left: var(--gap-l, 0px) !important;
+    top: 0 !important;
+    width: calc(100% - var(--gap-l, 0px) - var(--gap-r, 0px)) !important;
+    height: 100% !important;
+    object-fit: contain !important;
 }
-
-#safe-start :is(button, select) {
-    min-height: 44px;
-    padding: 0 16px;
-    border: 0;
-    border-radius: 8px;
-    background: #343943;
-    color: white;
-    font: inherit;
+.scrmux-phone-stretch .scrmux-theme-default-frame-layer { display: none !important; }
+.scrmux-phone-stretch[data-switching] #input-surface { pointer-events: none !important; }
+#ark-display {
+    position: fixed; top: max(6px, env(safe-area-inset-top)); left: max(6px, env(safe-area-inset-left));
+    z-index: 10000; color: white; background: rgb(20 23 27 / 90%); border-radius: 8px;
+    font: 14px/1.45 system-ui, sans-serif; font-variant-numeric: tabular-nums;
+    max-height: calc(100% - 16px); overflow: auto; color-scheme: dark;
 }
-
-#safe-start button:first-of-type {
-    background: #b7d8ff;
-    color: #11243b;
+#ark-display summary, #ark-display button {
+    display: flex; align-items: center; min-height: 44px; padding: 0 12px; cursor: pointer;
+    font: inherit; color: inherit; background: none; border: 0; list-style: none;
 }
-
-#safe-start span {
-    font-size: 14px;
-    color: #c6cbd3;
-}
-
-@media (orientation: landscape) and (pointer: coarse) {
-    #screen-container.scrmux-phone-stretch:is(:fullscreen, :-webkit-full-screen) {
-        --l: max(env(safe-area-inset-left, 0px), var(--gap-l, 0px));
-        --r: max(env(safe-area-inset-right, 0px), var(--gap-r, 0px));
-        --t: env(safe-area-inset-top, 0px);
-        background: black;
-    }
-
-    #screen-container.scrmux-phone-stretch:is(:fullscreen, :-webkit-full-screen) :is(#canvas-2d, #canvas-sr, #input-surface) {
-        position: absolute;
-        left: var(--l) !important;
-        top: var(--t) !important;
-        width: calc(100% - var(--l) - var(--r)) !important;
-        height: calc(100% - var(--t) - env(safe-area-inset-bottom, 0px)) !important;
-        object-fit: contain !important;
-    }
-
-    #screen-container.scrmux-phone-stretch:is(:fullscreen, :-webkit-full-screen) .scrmux-theme-default-frame-layer {
-        display: none !important;
-    }
-}
+#ark-display summary::-webkit-details-marker { display: none; }
+#ark-display summary:hover, #ark-display button:hover { background: #353940; }
+#ark-display :focus-visible { outline: 2px solid #9ad6ff; outline-offset: -3px; }
+#ark-display section { width: min(320px, 88vw); padding: 0 12px; box-sizing: border-box; }
+#ark-display label { display: grid; grid-template-columns: auto 1fr 62px; gap: 8px; align-items: center; }
+#ark-display input { width: 100%; margin: 0; height: 44px; accent-color: #9ad6ff; }
+#ark-display output { text-align: right; }
+#ark-display footer { display: flex; align-items: center; justify-content: space-between; }
+#ark-display footer button { color: #9ad6ff; }
+#ark-display [role=alert]:not(:empty) { padding: 8px 0; color: #ffb4aa; }

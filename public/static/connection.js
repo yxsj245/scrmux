@@ -25,6 +25,7 @@ let currentVideoResolution;
 let remoteCapabilities;
 let currentSessionID;
 let shareToken;
+let display;
 
 // 注册新版插件
 BUILTIN_PLUGIN_URLS.map((url) => pluginManager.registerBuiltin(url));
@@ -129,7 +130,13 @@ export async function StartSession() {
     }
 
     // 主屏硬编在连接前确定渲染尺寸，加入已有串流时不改变尺寸。
-    await preparePhoneStretch(sessionConfig);
+    try {
+        display = await preparePhoneStretch(sessionConfig, size => SendPacket('ark-size:' + size));
+    } catch (error) {
+        pluginManager.setSessionState('no-signal', { reason: 'error', message: error.message });
+        ShowToast(error.message, 6000);
+        return;
+    }
 
     // 1. 发起连接：切换至 loading 状态（触发 NOW LOADING...）
     pluginManager.setSessionState('loading', {
@@ -142,6 +149,7 @@ export async function StartSession() {
 
     // 2. 统一收口连接关闭事件（包括握手阶段失败与流媒体中途断开）
     wsConnection.addEventListener('close', (event) => {
+        display?.stop();
         pluginManager.teardownSession();
         if (pluginManager.getSessionState().state !== 'no-signal') {
             pluginManager.setSessionState('no-signal', {
@@ -207,6 +215,7 @@ function initializeStreamWorker() {
         if (event.data.type === 'resolution') {
             const { width, height } = event.data;
             currentVideoResolution = { width, height };
+            display?.frame(width, height);
             // 通知插件，分辨率发生了变化
             pluginManager.setVideoResolution(width, height);
 
@@ -240,6 +249,7 @@ function handleNexusHandshake(event) {
         const data = JSON.parse(event_data);
         // 4. 信令握手报错：直接切换至 no-signal 并终止后续处理
         if (data.status === "error") {
+            display?.error(data.message);
             ShowToast(data.message, 3000);
             pluginManager.setSessionState('no-signal', {
                 reason: 'error',
@@ -269,6 +279,7 @@ function handleNexusHandshake(event) {
             if (data.capabilities) {
                 const remoteCaps = data.capabilities;
                 const permission = data.permission;
+                display?.permission(permission);
                 switch (permission) {
                     case 7:
                         console.log("Permission level: full");

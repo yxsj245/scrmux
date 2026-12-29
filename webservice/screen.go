@@ -9,7 +9,6 @@ import (
 	"os"
 	"scrmux/consts"
 	"scrmux/nexus"
-	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -19,8 +18,7 @@ import (
 // 显示参数只用于已登录的主屏页面，不能作为服务端选择设备的依据。
 func (wm *WebMaster) serveScreen(c *gin.Context) {
 	device := os.Getenv("ARK_STRETCH_DEVICE")
-	edge, err := strconv.Atoi(os.Getenv("ARK_LONG_EDGE"))
-	if device == "" || device != c.Query("device_id") || err != nil || edge < 200 || edge > 4096 {
+	if device == "" || device != c.Query("device_id") {
 		c.FileFromFS("screen.html", http.FS(wm.staticFS))
 		return
 	}
@@ -30,7 +28,7 @@ func (wm *WebMaster) serveScreen(c *gin.Context) {
 		c.Status(http.StatusInternalServerError)
 		return
 	}
-	data, _ := json.Marshal(gin.H{"device_id": device, "long_edge": edge})
+	data, _ := json.Marshal(gin.H{"device_id": device})
 	script := "<script>window.__SCRMUX_STRETCH__=" + string(data) + ";</script></head>"
 	c.Header("Cache-Control", "private, no-store")
 	c.Data(http.StatusOK, "text/html; charset=utf-8", bytes.Replace(page, []byte("</head>"), []byte(script), 1))

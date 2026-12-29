@@ -72,7 +72,7 @@ def check() -> int:
             errors.append(f'缺少依赖：{path}')
     for name in (
         'ARK_DATA', 'ARK_DEVICES', 'ARK_MANAGER', 'ADB_SERVER_SOCKET',
-        'IDLE_SECONDS', 'ARK_STRETCH_DEVICE', 'ARK_LONG_EDGE',
+        'IDLE_SECONDS', 'ARK_STRETCH_DEVICE',
     ):
         if not os.environ.get(name, '').strip():
             errors.append(f'缺少环境变量 {name}')

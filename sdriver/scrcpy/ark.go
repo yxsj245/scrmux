@@ -33,6 +33,60 @@ var (
 type arkSession struct {
 	socket string
 	port   string
+	failure atomic.Pointer[string]
+	requested atomic.Pointer[arkGeometry]
+}
+
+func ArkAdaptive(id string) bool {
+	return id != "" && id == os.Getenv("ARK_STRETCH_DEVICE") && newArkSession(id) != nil
+}
+
+func arkSize(display string) (*arkGeometry, error) {
+	var w, h uint32
+	if arkDisplayPattern.MatchString(display) {
+		_, _ = fmt.Sscanf(display, "%dx%d", &w, &h)
+	}
+	if min(w, h) < 200 || min(w, h) > 2160 || max(w, h) > 3840 || (w|h)&1 != 0 {
+		return nil, fmt.Errorf("显示尺寸必须为偶数，短边 200 至 2160，长边不超过 3840，请调整窗口或留白后重试")
+	}
+	return &arkGeometry{w, h, w, h}, nil
+}
+
+func (da *ScrcpyDriver) ResizeArk(display string) error {
+	if da.ark == nil || da.videoConn == nil {
+		return fmt.Errorf("当前设备不支持物理尺寸切换")
+	}
+	g, err := arkSize(display)
+	if err != nil {
+		return err
+	}
+	var packet [8]byte
+	binary.BigEndian.PutUint32(packet[:4], g.width)
+	binary.BigEndian.PutUint32(packet[4:], g.height)
+	if err := da.videoConn.SetWriteDeadline(time.Now().Add(arkVideoTimeout)); err != nil {
+		return err
+	}
+	da.ark.requested.Store(g)
+	da.arkGeo.Store(nil)
+	if _, err := da.videoConn.Write(packet[:]); err != nil {
+		da.videoConn.Close()
+		return fmt.Errorf("发送硬件尺寸失败，请重新连接：%w", err)
+	}
+	return nil
+}
+
+func (da *ScrcpyDriver) ArkDone() <-chan struct{} {
+	if da.ark == nil {
+		return nil
+	}
+	return da.ctx.Done()
+}
+
+func (da *ScrcpyDriver) ArkFailure() string {
+	if reason := da.ark.failure.Load(); reason != nil {
+		return *reason
+	}
+	return "硬编串流中断，请检查合成器与 MPP 后重新连接"
 }
 
 func newArkSession(deviceID string) *arkSession {
@@ -79,7 +133,7 @@ func arkPrepareConn(conn net.Conn, port string, timeout time.Duration) error {
 }
 
 // openVideo 复用旧 video.sh 协议：video 端口 码率 长边上限 [宽x高]，收到
-// VEPU2 后把同一个 Unix 连接直接作为驱动的视频流。
+// VEPU3 后同一连接还可发送物理尺寸；旧采集器可能软件缩放，必须拒绝。
 func (a *arkSession) openVideo(rate, limit int, display string) (net.Conn, error) {
 	conn, err := net.DialTimeout("unix", a.socket, arkVideoTimeout)
 	if err != nil {
@@ -99,9 +153,9 @@ func (a *arkSession) openVideo(rate, limit int, display string) (net.Conn, error
 		conn.Close()
 		return nil, fmt.Errorf("硬编接口握手失败：%w", err)
 	}
-	if string(hello[:]) != "VEPU2\n" {
+	if string(hello[:]) != "VEPU3\n" {
 		conn.Close()
-		return nil, fmt.Errorf("硬编接口握手失败")
+		return nil, fmt.Errorf("硬编协议不兼容，请更新板端采集器后重试")
 	}
 	// 握手完成后流式读取由驱动生命周期控制，停止时关闭连接即可解除阻塞。
 	if err := conn.SetDeadline(time.Time{}); err != nil {
@@ -200,8 +254,12 @@ func (a *arkSession) prepareServerOptions(options map[string]string) (string, er
 		return "", fmt.Errorf("方舟主屏硬编需要选择 H.264")
 	}
 	display := options["new_display"]
-	if display != "" && !arkDisplayPattern.MatchString(display) {
-		return "", fmt.Errorf("显示尺寸无效，请选用宽×高预设")
+	if display != "" {
+		g, err := arkSize(display)
+		if err != nil {
+			return "", err
+		}
+		a.requested.Store(g)
 	}
 	delete(options, "vd_destroy_content")
 	delete(options, "vd_system_decorations")

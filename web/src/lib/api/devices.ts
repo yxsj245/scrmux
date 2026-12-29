@@ -71,7 +71,12 @@ export function buildStreamUrl(
       device.device_port !== undefined && device.device_port !== null
         ? String(device.device_port)
         : '',
-    ...mergedConfig,
+    ...(device.ark_adaptive ? {
+      protocol_transport: 'websocket',
+      video_codec: 'h264', audio_codec: 'opus',
+      video: true, audio: true, control: true,
+      video_bit_rate: mergedConfig.video_bit_rate ?? 8,
+    } : mergedConfig),
   };
 
   if (isJoining) {

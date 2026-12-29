@@ -23,9 +23,11 @@
   let driverValues = $state<Record<string, unknown>>({});
 
   const uniSchema = $derived(configStore.schemas.get('universal') || []);
-  const drvSchema = $derived(
-    device ? configStore.schemas.get(device.device_type.toLowerCase()) || [] : []
-  );
+  const drvSchema = $derived.by(() => {
+    if (!device) return [];
+    const fields = configStore.schemas.get(device.device_type.toLowerCase()) || [];
+    return device.ark_adaptive ? fields.filter((field) => field.name === 'video_bit_rate') : fields;
+  });
   const globalFallbackValues = $derived(configStore.getUniversalDefaults());
 
   // 远端配置只读视图的分组数据（对齐原 openRemoteConfigModal）
@@ -87,7 +89,7 @@
   open={Boolean(device)}
   title={mode === 'remote'
     ? `Remote · ${device?.device_display_name || device?.device_id || ''}`
-    : `Configure · ${device?.device_display_name || device?.device_id || ''}`}
+    : `${device?.ark_adaptive ? '串流设置' : 'Configure'} · ${device?.device_display_name || device?.device_id || ''}`}
   width="560px"
   {onClose}
 >
@@ -125,6 +127,7 @@
     </div>
   {:else}
     <div class="sections">
+      {#if !device?.ark_adaptive}
       <section>
         <h3>{i18n.t('devices.config_universal_title')}</h3>
         <SchemaForm
@@ -134,10 +137,11 @@
           {globalFallbackValues}
         />
       </section>
+      {/if}
 
       {#if drvSchema.length > 0}
         <section>
-          <h3>{device?.device_type?.toUpperCase()} {i18n.t('devices.config_driver_title')}</h3>
+          {#if !device?.ark_adaptive}<h3>{device?.device_type?.toUpperCase()} {i18n.t('devices.config_driver_title')}</h3>{/if}
           <SchemaForm schema={drvSchema} bind:values={driverValues} />
         </section>
       {/if}

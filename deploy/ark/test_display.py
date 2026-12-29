@@ -1,0 +1,58 @@
+import importlib.util
+from pathlib import Path
+import socket
+import struct
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+
+spec = importlib.util.spec_from_file_location('mpp', Path(__file__).with_name('redroid-mpp.py'))
+mpp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mpp)
+
+
+class DisplayTest(unittest.TestCase):
+    def test_bounds(self):
+        for size in [(2160, 3840), (3840, 2160), (1080, 2320), (200, 200)]:
+            self.assertEqual(mpp.checked_size(*size), size)
+        for size in [(2160, 3842), (2162, 2162), (199, 400), (201, 400)]:
+            with self.assertRaises(ValueError):
+                mpp.checked_size(*size)
+        self.assertEqual(mpp.physical((2320, 1080), 3), (1080, 2320))
+
+    def test_gpu(self):
+        mpp.verify_gpu(b'GLES: Mesa, Mali-G610 MC4 (Panfrost)')
+        for name in [b'GLES: SwiftShader', b'GLES: llvmpipe', b'']:
+            with self.assertRaises(RuntimeError):
+                mpp.verify_gpu(name)
+
+    def test_mode_socket(self):
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as server:
+            path = tmp + '/mode'
+            server.bind(path)
+            server.listen()
+            packets = []
+
+            def reply():
+                for result in (b'1', b'0'):
+                    with server.accept()[0] as client:
+                        packets.append(client.recv(8, socket.MSG_WAITALL))
+                        client.sendall(result)
+
+            thread = threading.Thread(target=reply, daemon=True)
+            thread.start()
+            mpp.set_mode(path, (1080, 2320))
+            with self.assertRaises(RuntimeError):
+                mpp.set_mode(path, (1080, 2400))
+            thread.join(2)
+            self.assertEqual(packets, [struct.pack('<II', 1080, h) for h in (2320, 2400)])
+
+    def test_wait_for_display(self):
+        dump = (b'GLES: Mesa, Mali-G610 MC4\nactiveMode={id=0, width=1080, height=2320}\n'
+                b'framebufferSpace=ProjectionSpace(bounds = Rect(0, 0, 1080, 2320),')
+        ready = (1, 2320, 1080, 2320, 1080, (1080, 2320))
+        with patch.object(mpp.subprocess, 'check_output', return_value=dump), \
+                patch.object(mpp, 'display_geometry', side_effect=[(1, 2400, 1080, 2400, 1080, (1080, 2400)), ready]):
+            self.assertEqual(mpp.wait_mode('test', (1080, 2320)), ready)

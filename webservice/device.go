@@ -23,6 +23,7 @@ import (
 
 type deviceView struct {
 	db.DeviceInfo
+	ArkAdaptive        bool   `json:"ark_adaptive,omitempty"`
 	DeviceAvailability string `json:"device_availability"`
 	DeviceADBState     string `json:"device_adb_state,omitempty"`
 	DevicePairing      string `json:"device_pairing"`
@@ -110,6 +111,7 @@ func (wm *WebMaster) handleListDevices(c *gin.Context) {
 		return
 	}
 	for i := range views {
+		views[i].ArkAdaptive = views[i].DeviceType == consts.DEVICE_TYPE_ANDROID && scrcpy.ArkAdaptive(views[i].DeviceID)
 		streaming, cfg := wm.Nexus.GetStreamingConfigByRemoteUUID(views[i].DeviceUUID)
 		views[i].DeviceStreaming = streaming
 		if streaming {

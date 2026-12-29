@@ -1,4 +1,5 @@
 export interface Device {
+  ark_adaptive?: boolean;
   device_uuid: string;
   device_type: string;
   device_id?: string;

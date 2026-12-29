@@ -152,6 +152,16 @@ func (n *Nexus) BindViewSessionToRemote(sessionID, remoteUUID string) error {
 	v.inputEventHandler = driver.SendEvent
 	v.deviceCaps = driver.Capabilities()
 	n.Unlock()
+	if d, ok := driver.(*scrcpy.ScrcpyDriver); ok && d.ArkDone() != nil && v.WSConn != nil {
+		go func() {
+			select {
+			case <-v.Done():
+			case <-d.ArkDone():
+				v.arkError(d.ArkFailure())
+				n.CloseViewSession(sessionID)
+			}
+		}()
+	}
 
 	// 锁外请求关键帧：新观众中途加入时立刻能看到画面，无需等待下一个 GOP
 	driver.RequestIDR(isFirst)
@@ -431,13 +441,39 @@ func (v *ViewSession) readWebSocketControlMessages(n *Nexus) {
 		}
 		switch mtype {
 		case websocket.TextMessage:
-			log.Printf("Text message received: %s", string(message))
+			const prefix = "ark-size:"
+			if len(message) >= len(prefix) && string(message[:len(prefix)]) == prefix {
+				if err := n.resizeArk(v, string(message[len(prefix):])); err != nil {
+					v.arkError(err.Error())
+				}
+			}
 		case websocket.BinaryMessage:
 			if err := v.handleInputMessage(message); err != nil {
 				log.Printf("Error handling binary WebSocket message: %v", err)
 			}
 		}
 	}
+}
+
+func (v *ViewSession) arkError(reason string) {
+	v.wsWriteMutex.Lock()
+	defer v.wsWriteMutex.Unlock()
+	_ = v.WSConn.WriteJSON(map[string]string{"status": "error", "message": reason})
+}
+
+func (n *Nexus) resizeArk(v *ViewSession, size string) error {
+	n.RLock()
+	b := n.bindings[n.sessionToRemote[v.SessionID]]
+	if b == nil || b.GetMasterSession() != v || !v.HavePermissionAdvanced() {
+		n.RUnlock()
+		return errors.New("仅主会话可修改物理显示尺寸")
+	}
+	d, ok := b.sdriver.(*scrcpy.ScrcpyDriver)
+	n.RUnlock()
+	if !ok {
+		return errors.New("当前设备不支持动态物理尺寸")
+	}
+	return d.ResizeArk(size)
 }
 
 func setupRemote(remoteUUID string, config RemoteConfig) (sdriver.SDriver, error) {

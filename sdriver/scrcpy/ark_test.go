@@ -30,6 +30,33 @@ func TestNewArkSessionDetection(t *testing.T) {
 	}
 }
 
+func TestArkDynamicSize(t *testing.T) {
+	for _, size := range []string{"3840x2160", "2160x3840", "2320x1080", "200x200"} {
+		if _, err := arkSize(size); err != nil {
+			t.Fatal(size, err)
+		}
+	}
+	for _, size := range []string{"3842x2160", "3000x3000", "1081x2320", "198x200", "1080x2400\n"} {
+		if _, err := arkSize(size); err == nil {
+			t.Fatal("未拒绝非法尺寸", size)
+		}
+	}
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	d := &ScrcpyDriver{ark: &arkSession{}, videoConn: client, arkGeo: &arkGeometryState{}}
+	d.arkGeo.Store(&arkGeometry{2400, 1080, 2400, 1080})
+	result := make(chan error, 1)
+	go func() { result <- d.ResizeArk("2320x1080") }()
+	var packet [8]byte
+	if _, err := io.ReadFull(server, packet[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil || d.arkGeo.Load() != nil || binary.BigEndian.Uint32(packet[:]) != 2320 || binary.BigEndian.Uint32(packet[4:]) != 1080 {
+		t.Fatalf("切换时必须暂停触控并发送新尺寸：%x %v", packet, err)
+	}
+}
+
 func TestArkPrepareConn(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

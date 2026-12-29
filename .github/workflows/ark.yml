@@ -1,0 +1,55 @@
+name: 方舟面板与硬编验证
+on:
+  push:
+    branches: [custom]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@main
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@main
+        with:
+          node-version: current
+      - uses: actions/setup-go@main
+        with:
+          go-version: stable
+          cache: false
+      - name: 检查采集协议
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -B -m unittest discover -s deploy/ark -v
+      - name: 构建控制台
+        run: |
+          npm ci --prefix web
+          npm run build --prefix web
+          npm run check --prefix web
+      - name: 验证全屏和触控留白
+        run: |
+          npm install --no-save --prefix integration/ark playwright
+          integration/ark/node_modules/.bin/playwright install chromium
+          node integration/ark/display.mjs
+      - uses: actions/upload-artifact@main
+        if: always()
+        with:
+          name: ark-browser
+          path: output/playwright/
+          if-no-files-found: ignore
+      - name: 测试服务和驱动
+        run: go test ./sdriver/scrcpy ./nexus ./webservice ./integration/ark
+      - name: 构建板端程序
+        run: |
+          mkdir dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o dist/scrmux .
+          cp deploy/ark/redroid-mpp.py deploy/ark/supervisor.py doc/ark.md dist/
+          sha256sum dist/*
+      - uses: actions/upload-artifact@main
+        with:
+          name: scrmux-ark-arm64
+          path: dist/
+          if-no-files-found: error

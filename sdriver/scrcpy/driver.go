@@ -129,6 +129,9 @@ func New(config map[string]string) (_ *ScrcpyDriver, retErr error) {
 	da.adbClient = NewADBClient(config["device_id"], da.scid, da.ctx)
 	defer func() {
 		if retErr != nil {
+			if da.ark != nil && da.videoConn != nil {
+				da.videoConn.Close()
+			}
 			da.adbClient.Stop()
 			da.cancel()
 		}
@@ -136,7 +139,15 @@ func New(config map[string]string) (_ *ScrcpyDriver, retErr error) {
 
 	// 板端直连模式：准备容器必须在音频编码探测之前完成。
 	da.ark = newArkSession(config["device_id"])
+	if config["device_id"] != "" && config["device_id"] == os.Getenv("ARK_STRETCH_DEVICE") && da.ark == nil {
+		return nil, errors.New("指定的方舟设备缺少硬编接口，已禁止回退，请检查服务配置")
+	}
 	if da.ark != nil {
+		if config["new_display"] == "true" {
+			if _, err := arkSize(config["new_display_resolution"]); err != nil {
+				return nil, err
+			}
+		}
 		da.arkGeo = &arkGeometryState{}
 		if err := da.ark.prepare(da.ctx); err != nil {
 			return nil, err
@@ -312,7 +323,8 @@ func New(config map[string]string) (_ *ScrcpyDriver, retErr error) {
 		if err != nil {
 			return nil, err
 		}
-		conn, err := da.ark.openVideo(video_bit_rate, max_size, arkDisplay)
+		delete(options, "max_size")
+		conn, err := da.ark.openVideo(video_bit_rate, 0, arkDisplay)
 		if err != nil {
 			return nil, err
 		}
