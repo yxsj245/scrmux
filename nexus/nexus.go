@@ -30,6 +30,7 @@ import (
 
 type Nexus struct {
 	sync.RWMutex
+	starting        sync.Map // 正在准备的设备，不在持有全局锁时等待安卓开机
 	configStore     *config.Store
 	bindings        map[string]*remoteBinding // remoteUUID -> 路由绑定关系
 	sessions        map[string]*ViewSession   // sessionID -> ViewSession
@@ -93,6 +94,10 @@ func (n *Nexus) Close() error {
 
 // 1. 连接设备并启动媒体泵
 func (n *Nexus) ConnectToRemote(remoteUUID string, config RemoteConfig) (isFirst bool, err error) {
+	if _, busy := n.starting.LoadOrStore(remoteUUID, struct{}{}); busy {
+		return false, errors.New("设备正在建立串流，请稍后从面板加入")
+	}
+	defer n.starting.Delete(remoteUUID)
 	n.RLock()
 	if _, exists := n.bindings[remoteUUID]; exists {
 		log.Printf("[nexus] Remote %s already connected, no need to connect again, skipping", remoteUUID)
@@ -110,11 +115,6 @@ func (n *Nexus) ConnectToRemote(remoteUUID string, config RemoteConfig) (isFirst
 	}
 
 	n.Lock()
-	if _, exists := n.bindings[remoteUUID]; exists {
-		n.Unlock()
-		// driver.Stop()
-		return false, fmt.Errorf("remote %s already connected", remoteUUID)
-	}
 	binding := &remoteBinding{
 		RemoteUUID:   remoteUUID,
 		RemoteConfig: config,
@@ -446,13 +446,15 @@ func setupRemote(remoteUUID string, config RemoteConfig) (sdriver.SDriver, error
 	if err != nil {
 		return nil, fmt.Errorf("failed to get device type for remoteID %s: %v", remoteUUID, err)
 	}
-	log.Println("[nexus]remote device info:", deviceInfo)
-	// log.Println("[nexus]remote config:", config)
 	var driver sdriver.SDriver
 	switch deviceInfo.DeviceType {
 	case consts.DEVICE_TYPE_ANDROID:
-		driver, err = scrcpy.New(config)
+		// 按登记设备选择开机目标，不使用网页传入的 ADB 地址。
+		if config == nil || deviceInfo.DeviceID == "" {
+			return nil, errors.New("缺少串流配置或登记的安卓设备地址，请检查设备后重试")
+		}
 		config["device_id"] = deviceInfo.DeviceID
+		driver, err = scrcpy.New(config)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create scrcpy driver for remoteUUID %s: %v", remoteUUID, err)
 		}

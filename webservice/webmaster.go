@@ -180,9 +180,7 @@ func (wm *WebMaster) registerAuthedRoutes(r *gin.Engine) {
 	// 串流页面与会话级操作
 	screen := authed.Group("/screen")
 	{
-		screen.GET("/:remoteuuid", func(c *gin.Context) {
-			c.FileFromFS("screen.html", http.FS(wm.staticFS))
-		})
+		screen.GET("/:remoteuuid", wm.serveScreen)
 		screen.GET("/ws", wm.handleScreenWS)
 		screen.POST("/generate-share", MasterAdvancedMiddleware(wm.Nexus), wm.handleGenerateShare)
 	}

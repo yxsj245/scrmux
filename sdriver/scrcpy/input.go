@@ -81,19 +81,27 @@ func (da *ScrcpyDriver) SendTouchEvent(e sdriver.TouchEvent) error {
 	normX := float64(e.PosX)
 	normY := float64(e.PosY)
 	// 将 0~65535 还原为当前视频流的真实像素坐标
-	realX := uint32(math.Round((normX / 65535.0) * float64(da.mediaMeta.Width)))
-	realY := uint32(math.Round((normY / 65535.0) * float64(da.mediaMeta.Height)))
+	width, height := da.mediaMeta.Width, da.mediaMeta.Height
+	realX := uint32(math.Round((normX / 65535.0) * float64(width)))
+	realY := uint32(math.Round((normY / 65535.0) * float64(height)))
+	if da.ark != nil {
+		mappedX, mappedY, mappedWidth, mappedHeight, ok := arkMapTouch(da.arkGeo.Load(), realX, realY, width, height)
+		if !ok {
+			return nil
+		}
+		realX, realY, width, height = mappedX, mappedY, mappedWidth, mappedHeight
+	}
 	// 2. 使用 Put 系列函数直接填充内存，速度极快
-	buf[0] = byte(e.Type())                                             // Type
-	buf[1] = e.Action                                                   // Action
-	binary.BigEndian.PutUint64(buf[2:10], e.PointerID)                  // PointerID (8 bytes)
-	binary.BigEndian.PutUint32(buf[10:14], realX)                       // PosX (4 bytes)
-	binary.BigEndian.PutUint32(buf[14:18], realY)                       // PosY (4 bytes)
-	binary.BigEndian.PutUint16(buf[18:20], uint16(da.mediaMeta.Width))  // Width (2 bytes)
-	binary.BigEndian.PutUint16(buf[20:22], uint16(da.mediaMeta.Height)) // Height (2 bytes)
-	binary.BigEndian.PutUint16(buf[22:24], e.Pressure)                  // Pressure (2 bytes)
-	binary.BigEndian.PutUint32(buf[24:28], e.Buttons)                   // Buttons (4 bytes)
-	binary.BigEndian.PutUint32(buf[28:32], e.Buttons)                   // Buttons (4 bytes)
+	buf[0] = byte(e.Type())                                // Type
+	buf[1] = e.Action                                      // Action
+	binary.BigEndian.PutUint64(buf[2:10], e.PointerID)     // PointerID (8 bytes)
+	binary.BigEndian.PutUint32(buf[10:14], realX)          // PosX (4 bytes)
+	binary.BigEndian.PutUint32(buf[14:18], realY)          // PosY (4 bytes)
+	binary.BigEndian.PutUint16(buf[18:20], uint16(width))  // Width (2 bytes)
+	binary.BigEndian.PutUint16(buf[20:22], uint16(height)) // Height (2 bytes)
+	binary.BigEndian.PutUint16(buf[22:24], e.Pressure)     // Pressure (2 bytes)
+	binary.BigEndian.PutUint32(buf[24:28], e.Buttons)      // Buttons (4 bytes)
+	binary.BigEndian.PutUint32(buf[28:32], e.Buttons)      // Buttons (4 bytes)
 
 	// 3. 一次性发送
 	return da.writeControl(buf)
@@ -198,15 +206,23 @@ func (da *ScrcpyDriver) SendScrollEvent(e sdriver.ScrollEvent) {
 	normX := float64(e.PosX)
 	normY := float64(e.PosY)
 	// 将 0~65535 还原为当前视频流的真实像素坐标
-	realX := uint32(math.Round((normX / 65535.0) * float64(da.mediaMeta.Width)))
-	realY := uint32(math.Round((normY / 65535.0) * float64(da.mediaMeta.Height)))
+	width, height := da.mediaMeta.Width, da.mediaMeta.Height
+	realX := uint32(math.Round((normX / 65535.0) * float64(width)))
+	realY := uint32(math.Round((normY / 65535.0) * float64(height)))
+	if da.ark != nil {
+		mappedX, mappedY, mappedWidth, mappedHeight, ok := arkMapTouch(da.arkGeo.Load(), realX, realY, width, height)
+		if !ok {
+			return
+		}
+		realX, realY, width, height = mappedX, mappedY, mappedWidth, mappedHeight
+	}
 	// log.Printf("Scroll event real coordinates: X=%d, Y=%d", realX, realY)
 	buf := make([]byte, 21)
 	buf[0] = TYPE_INJECT_SCROLL_EVENT
 	binary.BigEndian.PutUint32(buf[1:5], realX)
 	binary.BigEndian.PutUint32(buf[5:9], realY)
-	binary.BigEndian.PutUint16(buf[9:11], uint16(da.mediaMeta.Width))
-	binary.BigEndian.PutUint16(buf[11:13], uint16(da.mediaMeta.Height))
+	binary.BigEndian.PutUint16(buf[9:11], uint16(width))
+	binary.BigEndian.PutUint16(buf[11:13], uint16(height))
 	binary.BigEndian.PutUint16(buf[13:15], uint16(e.HScroll))
 	binary.BigEndian.PutUint16(buf[15:17], uint16(e.VScroll))
 	binary.BigEndian.PutUint32(buf[17:21], e.Buttons)

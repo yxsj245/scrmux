@@ -34,8 +34,10 @@ func (sd *ScrcpyDriver) Start() error {
 			select {
 			case <-sd.ctx.Done():
 				return
-			default:
-				controlEvent := <-sd.ControlChan
+			case controlEvent, ok := <-sd.ControlChan:
+				if !ok {
+					return
+				}
 				if err := sd.SendEvent(controlEvent); err != nil {
 					log.Println("Failed to send control event:", err)
 				}
@@ -54,6 +56,16 @@ func (sd *ScrcpyDriver) Pause() {
 }
 
 func (sd *ScrcpyDriver) RequestIDR(firstTime bool) {
+	if sd.ark != nil {
+		// 安卓端没有视频编码器，加入时直接补发最近一张完整关键帧。
+		sd.cacheMutex.RLock()
+		ready := len(sd.LastSPS) > 0 && len(sd.LastPPS) > 0 && len(sd.LastIDR) > 0
+		sd.cacheMutex.RUnlock()
+		if ready {
+			sd.sendCachedKeyFrame()
+		}
+		return
+	}
 	if sd.mediaMeta.VideoCodec == consts.CODEC_TYPE_AV1 {
 		sd.cacheMutex.Lock()
 		shouldRequest := firstTime || time.Since(sd.lastAV1IDRRequest) >= 500*time.Millisecond

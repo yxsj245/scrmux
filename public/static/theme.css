@@ -309,3 +309,64 @@ body::before {
     top: 24px;
     opacity: 1;
 }
+
+/* =========================================================================
+   手机横屏全屏：避让挖孔安全区、保持画布比例并隐藏默认主题装饰
+   ========================================================================= */
+
+#safe-start {
+    position: absolute;
+    inset: 0;
+    z-index: 9999;
+    display: grid;
+    place-content: center;
+    justify-items: center;
+    gap: 12px;
+    padding: 16px;
+    overflow: auto;
+    background: #12151a;
+    color: white;
+    text-align: center;
+}
+
+#safe-start :is(button, select) {
+    min-height: 44px;
+    padding: 0 16px;
+    border: 0;
+    border-radius: 8px;
+    background: #343943;
+    color: white;
+    font: inherit;
+}
+
+#safe-start button:first-of-type {
+    background: #b7d8ff;
+    color: #11243b;
+}
+
+#safe-start span {
+    font-size: 14px;
+    color: #c6cbd3;
+}
+
+@media (orientation: landscape) and (pointer: coarse) {
+    #screen-container.scrmux-phone-stretch:is(:fullscreen, :-webkit-full-screen) {
+        --l: max(env(safe-area-inset-left, 0px), var(--gap-l, 0px));
+        --r: max(env(safe-area-inset-right, 0px), var(--gap-r, 0px));
+        --t: env(safe-area-inset-top, 0px);
+        background: black;
+    }
+
+    #screen-container.scrmux-phone-stretch:is(:fullscreen, :-webkit-full-screen) :is(#canvas-2d, #canvas-sr, #input-surface) {
+        position: absolute;
+        left: var(--l) !important;
+        top: var(--t) !important;
+        width: calc(100% - var(--l) - var(--r)) !important;
+        height: calc(100% - var(--t) - env(safe-area-inset-bottom, 0px)) !important;
+        object-fit: contain !important;
+    }
+
+    #screen-container.scrmux-phone-stretch:is(:fullscreen, :-webkit-full-screen) .scrmux-theme-default-frame-layer {
+        display: none !important;
+    }
+}

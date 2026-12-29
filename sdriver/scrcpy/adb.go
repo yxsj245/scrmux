@@ -56,7 +56,10 @@ func (c *ADBClient) Reverse(local, remote string) error {
 }
 
 func (c *ADBClient) ReverseRemove(local string) error {
-	c.adb("reverse", "--remove", local)
+	// 清理可能发生在主上下文取消之后，使用独立限时，避免取消把清理本身也终止。
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	_ = c.adbContext(ctx, "reverse", "--remove", local)
 	// if err != nil {
 	// 	return fmt.Errorf("ADB Reverse Remove failed: %v", err)
 	// }
@@ -64,33 +67,48 @@ func (c *ADBClient) ReverseRemove(local string) error {
 }
 
 func (c *ADBClient) StartScrcpyServer(options map[string]string) error {
+	c.startScrcpyServer(options, 2*time.Second)
+	return nil
+}
+
+// StartScrcpyServerImmediate 不为 reverse 隧道留等待时间；板端直连模式已经
+// 完成先前的准备与 MPP 握手，server 可直接启动以提供音频与控制。
+func (c *ADBClient) StartScrcpyServerImmediate(options map[string]string) {
+	c.startScrcpyServer(options, 0)
+}
+
+func (c *ADBClient) startScrcpyServer(options map[string]string, delay time.Duration) {
 	cmdStr := toScrcpyCommand(options)
 
 	go func() {
-		time.Sleep(time.Second * 2) // 给一点时间让 reverse tunnel 生效
+		if delay > 0 {
+			time.Sleep(delay) // 给一点时间让 reverse tunnel 生效
+		}
 		log.Printf("Starting scrcpy server with command: %s", cmdStr)
 		err := c.adb("shell", cmdStr)
 		if err != nil {
 			log.Printf("Failed to run adb shell command: %v", err)
 			return
-		} else {
-			log.Println("Scrcpy server exited normally")
 		}
+		log.Println("Scrcpy server exited normally")
 	}()
 
 	// 这里我们无法立即知道是否成功，因为 Shell 命令会阻塞
 	// 真正的“成功”标志是我们的 Listener Accept 到了连接
-	return nil
 }
 
 func (c *ADBClient) adb(args ...string) error {
+	return c.adbContext(c.ctx, args...)
+}
+
+func (c *ADBClient) adbContext(ctx context.Context, args ...string) error {
 	// 如果没有指定设备地址，则使用默认 adb 命令
 	log.Printf("Executing on device %s: %s", c.deviceSerial, args)
 	if c.deviceSerial == "" {
-		return ExecADB(c.ctx, args...)
+		return ExecADB(ctx, args...)
 	}
 	// 否则，添加 -s 参数指定设备
-	return ExecADB(c.ctx, append([]string{"-s", c.deviceSerial}, args...)...)
+	return ExecADB(ctx, append([]string{"-s", c.deviceSerial}, args...)...)
 }
 
 // Directories that may hold the device's media codec definitions; the exact

@@ -24,6 +24,7 @@ func newTestUnlockRouter(t *testing.T, proxies, trustedIPs []string) (*WebMaster
 	wm.configStore.Dummy(config.Config{
 		PIN:            "482916",
 		TrustedProxies: proxies,
+		TrustedIPs:     trustedIPs,
 	})
 
 	r := gin.New()
@@ -48,6 +49,17 @@ func postUnlock(r *gin.Engine, remoteAddr, pin string, headers http.Header) *htt
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	return w
+}
+
+func TestPINClientListIsIndependentOfProxies(t *testing.T) {
+	wm, _ := newTestUnlockRouter(t, []string{"192.0.2.1"}, []string{"192.0.2.2"})
+	if wm.isTrustedIP("192.0.2.1") || !wm.isTrustedIP("192.0.2.2") {
+		t.Fatal("允许转发客户端地址的代理不应自动获得 PIN 登录权限")
+	}
+	wm.configStore.Dummy(config.Config{TrustedProxies: []string{"192.0.2.1"}})
+	if wm.isTrustedIP("192.0.2.1") || wm.isTrustedIP("192.0.2.2") {
+		t.Fatal("清空客户端名单后不应继续允许 PIN 登录")
+	}
 }
 
 func TestHandleUnlockProxyBypassRegression(t *testing.T) {

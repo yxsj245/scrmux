@@ -13,7 +13,9 @@ import (
 
 func TestMCPRouteBearerAuthentication(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	wm := New(&config.Store{}, fstest.MapFS{
+	store := &config.Store{}
+	store.Dummy(config.Config{MCPSecret: "test-mcp-secret"})
+	wm := New(store, fstest.MapFS{
 		"static/test.txt": &fstest.MapFile{Data: []byte("test")},
 	})
 	wm.setRouter()

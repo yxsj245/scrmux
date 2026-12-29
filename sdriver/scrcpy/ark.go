@@ -1,0 +1,236 @@
+package scrcpy
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"regexp"
+	"strconv"
+	"sync/atomic"
+	"time"
+
+	"scrmux/consts"
+)
+
+const (
+	arkPrepareTimeout = 70 * time.Second
+	arkVideoTimeout   = 6 * time.Second
+)
+
+var (
+	arkLoopbackPattern = regexp.MustCompile(`^127\.0\.0\.1:([1-9][0-9]{0,4})$`)
+	arkScidPattern     = regexp.MustCompile(`^[0-9a-fA-F]{8}$`)
+	arkDisplayPattern  = regexp.MustCompile(`^[1-9][0-9]{2,3}x[1-9][0-9]{2,3}$`)
+	arkIDRStartCode    = []byte{0, 0, 1, 0x65}
+)
+
+// arkSession 是板端 MPP 直连模式的会话参数。该模式只在 ARK_VIDEO 指向 Unix
+// 套接字、且设备地址是本机回环端口时启用；其它设备仍走原有 ADB 路径。
+type arkSession struct {
+	socket string
+	port   string
+}
+
+func newArkSession(deviceID string) *arkSession {
+	socket := os.Getenv("ARK_VIDEO")
+	if socket == "" {
+		return nil
+	}
+	match := arkLoopbackPattern.FindStringSubmatch(deviceID)
+	if match == nil {
+		return nil
+	}
+	return &arkSession{socket: socket, port: match[1]}
+}
+
+// prepare 请求板端准备容器。未登记的端口会在特权端校验中失败，从而阻止回环
+// 设备回退到安卓软编；必须在探测安卓音频编码器之前调用。
+func (a *arkSession) prepare(ctx context.Context) error {
+	dialCtx, cancel := context.WithTimeout(ctx, arkPrepareTimeout)
+	defer cancel()
+	dialer := net.Dialer{Timeout: arkPrepareTimeout}
+	conn, err := dialer.DialContext(dialCtx, "unix", a.socket)
+	if err != nil {
+		return fmt.Errorf("连接板端硬编接口失败：%w", err)
+	}
+	defer conn.Close()
+	return arkPrepareConn(conn, a.port, arkPrepareTimeout)
+}
+
+func arkPrepareConn(conn net.Conn, port string, timeout time.Duration) error {
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return fmt.Errorf("设置硬编接口超时失败：%w", err)
+	}
+	if _, err := io.WriteString(conn, "prepare "+port+"\n"); err != nil {
+		return fmt.Errorf("发送按需开机请求失败：%w", err)
+	}
+	var reply [6]byte
+	if _, err := io.ReadFull(conn, reply[:]); err != nil {
+		return fmt.Errorf("容器启动或安卓连接检查失败：%v；请查看按需开机日志后重试", err)
+	}
+	if string(reply[:]) != "ready\n" {
+		return fmt.Errorf("容器启动或安卓连接检查失败，请查看按需开机日志后重试")
+	}
+	return nil
+}
+
+// openVideo 复用旧 video.sh 协议：video 端口 码率 长边上限 [宽x高]，收到
+// VEPU2 后把同一个 Unix 连接直接作为驱动的视频流。
+func (a *arkSession) openVideo(rate, limit int, display string) (net.Conn, error) {
+	conn, err := net.DialTimeout("unix", a.socket, arkVideoTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("连接板端硬编视频接口失败：%w", err)
+	}
+	if err := conn.SetDeadline(time.Now().Add(arkVideoTimeout)); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("设置硬编视频超时失败：%w", err)
+	}
+	line := fmt.Sprintf("video %s %d %d %s\n", a.port, rate, limit, display)
+	if _, err := io.WriteString(conn, line); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("发送硬编视频请求失败：%w", err)
+	}
+	var hello [6]byte
+	if _, err := io.ReadFull(conn, hello[:]); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("硬编接口握手失败：%w", err)
+	}
+	if string(hello[:]) != "VEPU2\n" {
+		conn.Close()
+		return nil, fmt.Errorf("硬编接口握手失败")
+	}
+	// 握手完成后流式读取由驱动生命周期控制，停止时关闭连接即可解除阻塞。
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("清除硬编视频超时失败：%w", err)
+	}
+	return conn, nil
+}
+
+// arkStartVideo 通知板端开始输出 MPP 帧。
+func arkStartVideo(conn net.Conn) error {
+	if err := conn.SetWriteDeadline(time.Now().Add(arkVideoTimeout)); err != nil {
+		return fmt.Errorf("设置硬编视频超时失败：%w", err)
+	}
+	if _, err := io.WriteString(conn, "1"); err != nil {
+		return fmt.Errorf("启动硬编视频失败：%w", err)
+	}
+	if err := conn.SetWriteDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("清除硬编视频写超时失败：%w", err)
+	}
+	return nil
+}
+
+// arkKeyframe 去掉 IDR 之前的数据（MPP 会在首个 IDR 前写入 SEI），并把三字节
+// 起始码补成驱动侧要求的四字节起始码。
+func arkKeyframe(data []byte) ([]byte, error) {
+	offset := bytes.Index(data, arkIDRStartCode)
+	if offset < 0 {
+		return nil, fmt.Errorf("硬编关键帧缺少 IDR")
+	}
+	out := make([]byte, 1+len(data)-offset)
+	out[0] = 0
+	copy(out[1:], data[offset:])
+	return out, nil
+}
+
+type arkGeometry struct {
+	width       uint32
+	height      uint32
+	touchWidth  uint32
+	touchHeight uint32
+}
+
+type arkGeometryState = atomic.Pointer[arkGeometry]
+
+// arkParseGeometry 校验并解析 MPP 的 12 字节头 + 8 字节附带尺寸。校验条件与
+// 旧 bridge.py 一致：画面不得大于触控区域，长宽比误差不超过 2 像素。
+func arkParseGeometry(header, extra []byte) (*arkGeometry, error) {
+	if len(header) < 12 || len(extra) < 8 {
+		return nil, fmt.Errorf("硬编画面尺寸数据无效")
+	}
+	w := binary.BigEndian.Uint32(header[4:8])
+	h := binary.BigEndian.Uint32(header[8:12])
+	lw := binary.BigEndian.Uint32(extra[0:4])
+	lh := binary.BigEndian.Uint32(extra[4:8])
+	if w == 0 || h == 0 || w > lw || h > lh || lw > 4096 || lh > 4096 {
+		return nil, fmt.Errorf("硬编画面与触控比例不匹配，请恢复原生分辨率")
+	}
+	diff := int64(w)*int64(lh) - int64(h)*int64(lw)
+	if diff < 0 {
+		diff = -diff
+	}
+	longest := lw
+	if lh > longest {
+		longest = lh
+	}
+	if diff > 2*int64(longest) {
+		return nil, fmt.Errorf("硬编画面与触控比例不匹配，请恢复原生分辨率")
+	}
+	return &arkGeometry{width: w, height: h, touchWidth: lw, touchHeight: lh}, nil
+}
+
+// arkMapTouch 把以视频画面为基准的触摸/滚轮坐标换算到主屏触控尺寸。首个
+// 几何包未到或尺寸不匹配时返回 false，与旧桥接丢弃此类控制包的语义一致。
+func arkMapTouch(geometry *arkGeometry, x, y, width, height uint32) (uint32, uint32, uint32, uint32, bool) {
+	if geometry == nil || geometry.width == 0 || geometry.height == 0 ||
+		geometry.touchWidth == 0 || geometry.touchHeight == 0 ||
+		geometry.width != width || geometry.height != height {
+		return 0, 0, 0, 0, false
+	}
+	scale := func(value, source, target uint32) uint32 {
+		scaled := uint64(value) * uint64(target) / uint64(source)
+		if scaled >= uint64(target) {
+			return target - 1
+		}
+		return uint32(scaled)
+	}
+	return scale(x, width, geometry.touchWidth), scale(y, height, geometry.touchHeight),
+		geometry.touchWidth, geometry.touchHeight, true
+}
+
+// prepareServerOptions 把传给 scrcpy-server 的参数改成只采集音频与控制：
+// 视频由 MPP 提供，显示固定主屏，坐标由驱动侧直接映射。
+func (a *arkSession) prepareServerOptions(options map[string]string) (string, error) {
+	if options["video_codec"] != consts.CODEC_TYPE_H264 {
+		return "", fmt.Errorf("方舟主屏硬编需要选择 H.264")
+	}
+	display := options["new_display"]
+	if display != "" && !arkDisplayPattern.MatchString(display) {
+		return "", fmt.Errorf("显示尺寸无效，请选用宽×高预设")
+	}
+	delete(options, "vd_destroy_content")
+	delete(options, "vd_system_decorations")
+	delete(options, "video_encoder")
+	for _, key := range []string{"audio", "control"} {
+		if options[key] != "true" && options[key] != "false" {
+			return "", fmt.Errorf("%s 开关无效，请检查串流参数后重试", key)
+		}
+	}
+	options["display_id"] = "0"
+	delete(options, "new_display")
+	options["video"] = "false"
+	options["send_device_meta"] = "false"
+	if !arkScidPattern.MatchString(options["scid"]) {
+		return "", fmt.Errorf("无效的投屏会话编号")
+	}
+	rate, err := strconv.Atoi(options["video_bit_rate"])
+	if err != nil {
+		return "", fmt.Errorf("请检查 Scrmux 的码率和长边上限")
+	}
+	limit := 0
+	if value, ok := options["max_size"]; ok && value != "" {
+		limit, err = strconv.Atoi(value)
+		if err != nil {
+			return "", fmt.Errorf("请检查 Scrmux 的码率和长边上限")
+		}
+	}
+	if rate < 100_000 || rate > 100_000_000 || limit < 0 || (limit != 0 && (limit < 128 || limit > 16384)) {
+		return "", fmt.Errorf("请检查 Scrmux 的码率和长边上限")
+	}
+	return display, nil
+}

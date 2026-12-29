@@ -1,0 +1,14 @@
+--- bin/connect.sh
++++ bin/connect.sh
+@@ -5,3 +5,3 @@
+ failed=0
+-adb=(runuser -u scrmux -- env HOME="$ARK_DATA" /usr/bin/adb -P "$ANDROID_ADB_SERVER_PORT")
++adb=(/usr/bin/setpriv --reuid=scrmux --regid=scrmux --clear-groups --no-new-privs env HOME="$ARK_DATA" /usr/bin/adb -P "$ANDROID_ADB_SERVER_PORT")
+ while read -r port name id state pid <&3; do
+--- bin/prepare.sh
++++ bin/prepare.sh
+@@ -39,3 +39,3 @@
+ done
+-adb=(runuser -u scrmux -- env HOME="$ARK_DATA" /usr/bin/adb -P "$ANDROID_ADB_SERVER_PORT")
++adb=(/usr/bin/setpriv --reuid=scrmux --regid=scrmux --clear-groups --no-new-privs env HOME="$ARK_DATA" /usr/bin/adb -P "$ANDROID_ADB_SERVER_PORT")
+ for attempt in {1..10}; do

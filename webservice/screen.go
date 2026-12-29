@@ -1,14 +1,40 @@
 package webservice
 
 import (
+	"bytes"
+	"encoding/json"
+	"io/fs"
 	"log"
+	"net/http"
+	"os"
 	"scrmux/consts"
 	"scrmux/nexus"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
+
+// 显示参数只用于已登录的主屏页面，不能作为服务端选择设备的依据。
+func (wm *WebMaster) serveScreen(c *gin.Context) {
+	device := os.Getenv("ARK_STRETCH_DEVICE")
+	edge, err := strconv.Atoi(os.Getenv("ARK_LONG_EDGE"))
+	if device == "" || device != c.Query("device_id") || err != nil || edge < 200 || edge > 4096 {
+		c.FileFromFS("screen.html", http.FS(wm.staticFS))
+		return
+	}
+	page, err := fs.ReadFile(wm.staticFS, "screen.html")
+	if err != nil {
+		log.Printf("读取投屏页面失败：%v，请检查构建产物后重试", err)
+		c.Status(http.StatusInternalServerError)
+		return
+	}
+	data, _ := json.Marshal(gin.H{"device_id": device, "long_edge": edge})
+	script := "<script>window.__SCRMUX_STRETCH__=" + string(data) + ";</script></head>"
+	c.Header("Cache-Control", "private, no-store")
+	c.Data(http.StatusOK, "text/html; charset=utf-8", bytes.Replace(page, []byte("</head>"), []byte(script), 1))
+}
 
 var upgrader = websocket.Upgrader{
 	// CheckOrigin: func(r *http.Request) bool {
@@ -110,13 +136,12 @@ func (wm *WebMaster) handleScreenWS(c *gin.Context) {
 		conn.WriteJSON(map[string]any{"status": "error", "message": err.Error()})
 		return
 	}
-	log.Printf("Received remote config: %+v", remoteConfig)
-
 	// Connect to the remote device using the provided remote UUID
 	isFirst, err := wm.Nexus.ConnectToRemote(remoteUUID, remoteConfig)
 	if err != nil {
 		log.Println("Failed to connect to remote device:", err)
 		conn.WriteJSON(map[string]any{"status": "error", "message": err.Error()})
+		wm.Nexus.CloseViewSession(viewSession.SessionID)
 		return
 	}
 	if isFirst {

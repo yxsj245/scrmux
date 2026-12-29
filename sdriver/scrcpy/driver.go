@@ -53,6 +53,9 @@ type ScrcpyDriver struct {
 	adbClient *ADBClient
 	scid      string
 
+	ark    *arkSession
+	arkGeo *arkGeometryState
+
 	cacheMutex         sync.RWMutex
 	LastVPS            []byte
 	LastSPS            []byte
@@ -124,13 +127,31 @@ func New(config map[string]string) (_ *ScrcpyDriver, retErr error) {
 	da.ctx, da.cancel = context.WithCancel(context.Background())
 	// da.localMode = utils.IsLocalRootMode()
 	da.adbClient = NewADBClient(config["device_id"], da.scid, da.ctx)
+	defer func() {
+		if retErr != nil {
+			da.adbClient.Stop()
+			da.cancel()
+		}
+	}()
+
+	// 板端直连模式：准备容器必须在音频编码探测之前完成。
+	da.ark = newArkSession(config["device_id"])
+	if da.ark != nil {
+		da.arkGeo = &arkGeometryState{}
+		if err := da.ark.prepare(da.ctx); err != nil {
+			return nil, err
+		}
+	}
 
 	applyStreamDefaults(config)
 
 	if config["audio"] == "true" {
-		supportOpus, err := da.adbClient.SupportOpusAudio()
-		if err != nil {
-			return nil, err
+		supportOpus := false
+		if da.ark == nil {
+			supportOpus, err = da.adbClient.SupportOpusAudio()
+			if err != nil {
+				return nil, err
+			}
 		}
 		if err := da.configureAudio(config, supportOpus); err != nil {
 			return nil, err
@@ -170,7 +191,12 @@ func New(config map[string]string) (_ *ScrcpyDriver, retErr error) {
 	os.Remove(SCRCPY_SERVER_LOCAL_PATH)
 	// }
 
-	listener, err := net.Listen("tcp", ":"+localPort)
+	listenAddr := ":" + localPort
+	if os.Getenv("ARK_VIDEO") != "" {
+		// 板端的全部 ADB 反连都走本机，不能因选择其它设备而放开监听。
+		listenAddr = "127.0.0.1:" + localPort
+	}
+	listener, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		log.Printf("[scrcpy] cannot listen on port %s: %v", localPort, err)
 		return nil, err
@@ -187,7 +213,6 @@ func New(config map[string]string) (_ *ScrcpyDriver, retErr error) {
 				conn.Close()
 			}
 		}
-		da.adbClient.ReverseRemove(fmt.Sprintf("localabstract:scrcpy_%s", da.scid))
 	}()
 
 	// da.adbClient.cancel()
@@ -282,7 +307,25 @@ func New(config map[string]string) (_ *ScrcpyDriver, retErr error) {
 		options["new_display"] = config["new_display_resolution"]
 	}
 
-	da.adbClient.StartScrcpyServer(options)
+	if da.ark != nil {
+		arkDisplay, err := da.ark.prepareServerOptions(options)
+		if err != nil {
+			return nil, err
+		}
+		conn, err := da.ark.openVideo(video_bit_rate, max_size, arkDisplay)
+		if err != nil {
+			return nil, err
+		}
+		da.videoConn = conn
+		if options["audio"] == "true" || options["control"] == "true" {
+			da.adbClient.StartScrcpyServerImmediate(options)
+		}
+		if err := arkStartVideo(conn); err != nil {
+			return nil, err
+		}
+	} else {
+		da.adbClient.StartScrcpyServer(options)
+	}
 	da.options = options
 	// log.Println("Scrcpy server started successfully")
 	// conns := make([]net.Conn, 3)
@@ -293,7 +336,13 @@ func New(config map[string]string) (_ *ScrcpyDriver, retErr error) {
 	timeout := time.Second * 5
 	setAcceptDeadline(listener, timeout)
 
-	if options["video"] == "true" {
+	if da.ark != nil {
+		// 板端视频直接来自 MPP 的 Unix 连接，不经过 scrcpy server，也没有
+		// 设备名/编码声明握手；音频与控制连接仍由 server 反向连入。
+		da.deviceName = config["device_id"]
+		da.capabilities.Abilities |= sdriver.ABILITY_CAN_VIDEO
+		da.mediaMeta.VideoCodec = consts.CODEC_TYPE_H264
+	} else if options["video"] == "true" {
 		conn, err := listener.Accept()
 		if err != nil {
 			log.Printf("[scrcpy] Accept failed (可能是 scrcpy-server 启动失败): %v", err)
@@ -301,15 +350,15 @@ func New(config map[string]string) (_ *ScrcpyDriver, retErr error) {
 			da.adbClient.ReverseRemove(fmt.Sprintf("localabstract:scrcpy_%s", da.scid))
 			return nil, fmt.Errorf("failed to accept connection from scrcpy-server: %v", err)
 		}
-		err = da.readDeviceMeta(conn)
+		da.videoConn = conn
+		err = da.readDeviceMeta(da.videoConn)
 		if err != nil {
 			log.Println("Failed to read device metadata:", err)
 			return nil, err
 		}
 		log.Printf("[scrcpy] Connected Device: %s", da.deviceName)
-		da.videoConn = conn
 		da.capabilities.Abilities |= sdriver.ABILITY_CAN_VIDEO
-		codecID := readCodecID(conn)
+		codecID := readCodecID(da.videoConn)
 		da.mediaMeta.VideoCodec = codecID
 	}
 	if options["audio"] == "true" {

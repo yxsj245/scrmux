@@ -13,7 +13,15 @@ import (
 	"github.com/pion/rtp/codecs/av1/obu"
 )
 
+const maxVideoFrameSize = 64 * 1024 * 1024
+
 func (da *ScrcpyDriver) convertVideoFrame() {
+	defer func() {
+		// 板端视频断开时结束整个会话，避免 scrcpy server 与音频残留。
+		if da.ark != nil && da.cancel != nil && (da.ctx == nil || da.ctx.Err() == nil) {
+			da.cancel()
+		}
+	}()
 	var headerBuf [12]byte
 	header := ScrcpyFrameHeader{}
 	var nalTypeF func(byte) byte
@@ -34,7 +42,23 @@ func (da *ScrcpyDriver) convertVideoFrame() {
 			av1ConfigPending = false
 			width := binary.BigEndian.Uint32(headerBuf[4:8])
 			height := binary.BigEndian.Uint32(headerBuf[8:12])
-			// log.Printf("Received session packet, new size: %dx%d", width, height)
+			if da.ark != nil {
+				// 板端 MPP 在会话尺寸后附带 8 字节触控区域尺寸。
+				var extra [8]byte
+				if _, err := io.ReadFull(da.videoConn, extra[:]); err != nil {
+					log.Println("读取硬编触控尺寸失败，请重新连接：", err)
+					return
+				}
+				geometry, err := arkParseGeometry(headerBuf[:], extra[:])
+				if err != nil {
+					log.Printf("硬编画面尺寸无效：%v", err)
+					return
+				}
+				da.arkGeo.Store(geometry)
+				width = geometry.width
+				height = geometry.height
+				log.Printf("MPP 主屏幕 %d×%d，触控 %d×%d", geometry.width, geometry.height, geometry.touchWidth, geometry.touchHeight)
+			}
 			da.updateSize(width, height)
 			continue
 		}
@@ -45,9 +69,15 @@ func (da *ScrcpyDriver) convertVideoFrame() {
 		}
 		// log.Println("header:", string(headerBuf[:]))
 
+		da.cacheMutex.Lock()
 		da.LastPTS = header.PTS
+		da.cacheMutex.Unlock()
 		// showFrameHeaderInfo(frame.Header)
 		frameSize := int(header.Size)
+		if frameSize <= 0 || frameSize > maxVideoFrameSize {
+			log.Printf("视频帧长度无效：%d，请检查编码器后重试", frameSize)
+			return
+		}
 
 		videoBuffer := da.videoBuffer.Load()
 		var payloadBuf []byte
@@ -60,6 +90,16 @@ func (da *ScrcpyDriver) convertVideoFrame() {
 		if _, err := io.ReadFull(da.videoConn, payloadBuf); err != nil {
 			log.Println("Failed to read video frame payload:", err)
 			return
+		}
+		if da.ark != nil && header.IsKeyFrame {
+			// MPP 关键帧在首个 IDR 前带 SEI 与三字节起始码，驱动上层需要
+			// 从四字节起始码的 IDR 开始，以便缓存与回放关键帧。
+			keyframe, err := arkKeyframe(payloadBuf)
+			if err != nil {
+				log.Printf("[scrcpy] %v", err)
+				return
+			}
+			payloadBuf = keyframe
 		}
 
 		if da.mediaMeta.VideoCodec == consts.CODEC_TYPE_AV1 {
@@ -156,8 +196,10 @@ func (da *ScrcpyDriver) convertVideoFrame() {
 		if header.IsKeyFrame {
 			switch nalType {
 			case 5, 19, 20, 21: // H.264 IDR / H.265 IDR_W_RADL
-				da.sendWithCachedConfigFrame(da.LastPTS, payloadBuf)
+				da.cacheMutex.Lock()
 				da.LastIDR = createCopy(payloadBuf[4:], "last IDR") // 去掉起始码
+				da.cacheMutex.Unlock()
+				da.sendWithCachedConfigFrame(da.LastPTS, payloadBuf)
 				// log.Printf("Cached new IDR frame, size=%d bytes\n", len(da.LastIDR))
 				continue
 			case 6, 39, 40: // H.264 SEI / H.265 Prefix/Suffix SEI
@@ -184,7 +226,8 @@ func (da *ScrcpyDriver) convertVideoFrame() {
 		}
 		switch nalType {
 		case 7, 32: // H.264 SPS / H.265 VPS
-			go da.updateCache(payloadBuf, da.mediaMeta.VideoCodec)
+			// 参数集必须在下一张 IDR 之前可用，尤其是硬编的静止画面。
+			da.updateCache(payloadBuf, da.mediaMeta.VideoCodec)
 			continue
 		}
 		select {

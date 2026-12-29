@@ -1,0 +1,71 @@
+[Unit]
+Description=方舟 Scrmux 单服务（面板、ADB、硬编接口、巡检与空闲停机）
+Documentation=file:/opt/scrmux/docs/ark.md
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=simple
+# root 只用于管理 video.sh、连接/空闲巡检和启动子进程；面板与 ADB 由
+# supervisor 以 scrmux 用户启动。socket 和只读环境文件仍由系统单元提供。
+User=root
+WorkingDirectory=/opt/scrmux
+EnvironmentFile=/opt/scrmux/ark.env
+EnvironmentFile=-/opt/scrmux/lucky-http.env
+EnvironmentFile=/opt/scrmux/ark/display.env
+Environment=HOME=/opt/scrmux
+Environment=PYTHONUNBUFFERED=1
+Environment=ARK_SERVICE_USER=scrmux
+Environment=IDLE_SECONDS=1800
+
+# 显式传入 --socket，避免 EnvironmentFile 中的旧 ARK_VIDEO 覆盖 RuntimeDirectory 路径。
+ExecStartPre=/opt/scrmux/venv/bin/python -EsB /opt/scrmux/ark/supervisor.py --check --socket /run/scrmux-ark/video.sock
+ExecStart=/opt/scrmux/venv/bin/python -EsB /opt/scrmux/ark/supervisor.py --socket /run/scrmux-ark/video.sock
+
+RuntimeDirectory=scrmux-ark
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=no
+
+# supervisor 负责子进程接线；systemd 负责 cgroup 清理和失败恢复。
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+TimeoutStartSec=30
+TimeoutStopSec=15
+UMask=0077
+LimitNOFILE=4096
+TasksMax=256
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+# video.sh -> prepare.sh 用 findmnt 检查数据盘必须为 rw；@DATA_ROOT@ 由部署时从
+# storage.env 填入。video.sh -> manage.sh 还需要创建/锁定 /opt/redroid 下的采集锁。
+ReadWritePaths=/opt/scrmux/data /opt/redroid -@DATA_ROOT@
+# root 侧需要切换用户、加载 uhid、访问 Docker socket，并通过 /proc/$pid/root
+# 读取容器 hwcomposer.sock 和 dev/uhid（需要 CAP_SYS_PTRACE）；面板与 ADB 在
+# setuid 后不继承这些能力，NoNewPrivileges 也阻止再取得权限。
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_KILL CAP_SETGID CAP_SETUID CAP_SYS_MODULE CAP_SYS_PTRACE
+
+# PrivateDevices 会隐藏 MPP 和 DMA heap；改用白名单只放行硬件编码需要的设备组。
+# redroid-mpp.py 直接打开 /dev/dma_heap/system，MPP 库打开 /dev/mpp_service；
+# /dev/mpp_service 为 root:a588 0660，scrmux 用户本身无权打开。
+DevicePolicy=closed
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/zero rw
+DeviceAllow=/dev/full rw
+DeviceAllow=/dev/random rw
+DeviceAllow=/dev/urandom rw
+DeviceAllow=/dev/tty rw
+DeviceAllow=/dev/ptmx rw
+DeviceAllow=char-pts rw
+DeviceAllow=char-mpp_service rw
+DeviceAllow=char-dma_heap rw
+
+# 保留现有 LAN、Lucky 和本机回环限制；部署时从现有规则填入 @ALLOW@。
+IPAddressDeny=any
+IPAddressAllow=@ALLOW@
+
+[Install]
+WantedBy=multi-user.target

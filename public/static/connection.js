@@ -5,6 +5,7 @@ import { HandleBinaryData } from './connection-handle-msg.js'
 import { SetupWebSocketTransport } from './connection-websocket.js'
 import { SetupLocal, SetRemoteDescription, SendDataChannelPacket } from './connection-webrtc.js';
 import { initAudioPipeline, syncAudioWithStreamWorker } from '/static/connection-audio.js';
+import { preparePhoneStretch } from './phone-stretch.js';
 
 import { Capability } from './sdk/capability.js';
 import { pluginManager } from './sdk/plugin-manager.js';
@@ -126,6 +127,9 @@ export async function StartSession() {
         });
         return;
     }
+
+    // 主屏硬编在连接前确定渲染尺寸，加入已有串流时不改变尺寸。
+    await preparePhoneStretch(sessionConfig);
 
     // 1. 发起连接：切换至 loading 状态（触发 NOW LOADING...）
     pluginManager.setSessionState('loading', {

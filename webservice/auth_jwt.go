@@ -112,7 +112,8 @@ func (wm *WebMaster) isTrustedIP(ip string) bool {
 	if host == nil {
 		return false
 	}
-	for _, source := range wm.configStore.Get().TrustedProxies {
+	// 代理名单只用于解析来源，PIN 权限由客户端名单单独决定。
+	for _, source := range wm.configStore.Get().TrustedIPs {
 		source = strings.TrimSpace(source)
 		if source == "" {
 			continue
