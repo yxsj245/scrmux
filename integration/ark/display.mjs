@@ -13,6 +13,7 @@ try {
         const origin = 'https://console.test';
         await page.route('**/*', async route => {
             const url = new URL(route.request().url());
+            if (['fonts.googleapis.com', 'fonts.gstatic.com'].includes(url.hostname)) return route.continue();
             if (url.origin !== origin) return route.abort();
             const path = url.pathname;
             if (path === '/api/device/list') return route.fulfill({ json: { devices: [{
@@ -52,8 +53,10 @@ try {
             await page.locator('.btn-start').tap();
             await page.waitForFunction(() => document.fullscreenElement?.classList.contains('ark-player'));
             const frame = page.frameLocator('.ark-player iframe');
-            await frame.locator('#ark-display summary').tap();
+            await frame.locator('#ark-display [role=status]').waitFor({state:'attached'});
             const child = page.frames().find(f => f.url().includes('/screen/test'));
+            await child.waitForFunction(() => Boolean(window.control));
+            await frame.locator('#ark-display summary').tap();
             assert.equal(await child.evaluate(() => config.new_display_resolution), `${width*dpr}x${height*dpr}`);
             assert.equal(await child.evaluate(() => renderSize(2400,1080,80,0)), '2320x1080');
             await assert.rejects(child.evaluate(() => renderSize(3841,2160,0,0)), /3840/);

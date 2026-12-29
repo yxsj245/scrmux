@@ -4,21 +4,23 @@
 
 ## 使用
 
-1. 通过原来的反代或局域网 `/console` 登录。浏览设备不会开机。选择已登记的安卓设备，视频选 H.264，推荐 1440p。主会话会启动已停止的容器；不会创建容器、解锁或启动游戏。
-2. 手机上横放后选择「横屏全屏连接」，按需指定挖孔位置。「普通连接」使用面板设置。全屏选项会调整安卓主屏的渲染尺寸，不会新建隔离屏幕。改变尺寸需新建主会话。
+1. 通过支持 WebCodecs 的安全上下文（通常是 HTTPS）登录 `/console`。方舟设备的配置只需设置码率。点击串流，在当前页申请全屏；浏览器拒绝时可在窗口内继续或重试。主会话按需开机，不会解锁或启动游戏。
+2. 打开「显示调整」分别拖动左右留白，单位是设备像素，按设备在当前浏览器保存。拖动时先预览，停下约 220 毫秒后自动提交。画面尺寸为视口乘以设备像素比再减留白，奇数边向下对齐到偶数。短边至少 200、至多 2160，长边至多 3840，超界不截小。主会话控制安卓物理尺寸，加入者只改变自己的画布。切换可能引起应用重新布局；若硬件不支持，将显示失败原因。退出主会话会结束所有加入会话并请求恢复原物理尺寸。
 3. 同一设备已有串流时选择加入，不要重复开机。桌面入口和网页仍共用采集锁，不能同时采集。最后退出后，连续空闲 1800 秒会结束容器内的应用并停机；保持 ADB 在线不算使用。
 
 ## 运行依赖和配置
 
 - `deploy/ark/scrmux-ark.service` 是模板。安装时用旧单元 `systemctl show -p IPAddressAllow --value scrmux-ark` 的非空结果替换 `@ALLOW@`，用受管存储配置 `storage.env` 的 `DATA_ROOT` 替换 `@DATA_ROOT@`；不得放宽成全网。保留 `ark.env`、`lucky-http.env`、`devices.list`、面板数据目录、证书及现有反代。撤下旧单元的覆盖目录，以免启动旧程序。
-- 在 `/opt/scrmux/ark/` 放入 `scrmux`、`supervisor.py`，把 `ffmpeg` 链接到原有 `../bin/ffmpeg`。由 root 管理这个目录，面板用户只能读和执行。`display.env` 中的 `ARK_STRETCH_DEVICE` 取登记的回环 ADB 地址，`ARK_LONG_EDGE` 取容器启动参数 `androidboot.redroid_width` 和 `androidboot.redroid_height` 的较大值。更换物理尺寸后更新该值并重启。
+- 在 `/opt/scrmux/ark/` 放入 `scrmux`、`supervisor.py`，把 `ffmpeg` 链接到原有 `../bin/ffmpeg`。由 root 管理这个目录，面板用户只能读和执行。`display.env` 中的 `ARK_STRETCH_DEVICE` 取登记的回环 ADB 地址，旧的 `ARK_LONG_EDGE` 不再使用。
+- 先确认实例已安装动态 HWC，具备 `hwc-mode.sock`、`hwcomposer.sock`，安卓没有 `wm size` 覆盖。网页采集使用 `VEPU3`，桌面保持 `VEPU2`。在无人投屏时备份并配套更新以上两项和管理器目录下的 `stream/redroid-mpp.py`，保留原权限、虚拟环境和 `mpp-library`。后者由桌面与网页共用；仅升级面板会拒绝旧握手。回退此功能时一起恢复这三项，再重启单元，不需要更换安卓镜像。
+- 只允许 Mali-G610 合成、线性 RGBA DMA-BUF 直送 MPP。高度非 16 倍数时，缓冲容量仍须容纳向上对齐的完整行数，不足则拒绝。触控、网络、音频仍可用 CPU。客户端请求优先硬解，浏览器无法保证实际解码器。尺寸通过受管连接传递，切勿对外暴露 HWC 接口。
 - 使用原有虚拟环境、`bin/video.sh`、`prepare.sh`、`devices.py`、`connect.sh`、`ark-idle.py` 以及共享的 reDroid 管理器和 MPP 编码器。服务使用系统 ADB，不再调用 ADB 包装器或视频桥。原 `ARK_VIDEO` 由监督进程覆盖为 `/run/scrmux-ark/video.sock`，只允许 root 和面板组连接。ADB 与反向握手仅绑定本机。不要对外开放这些接口。
 - 受管端校验容器、端口、挂载和采集锁。Go 驱动发送 `prepare` 后再请求 `video`，直接接收硬编 H.264、解析触控尺寸及缓存关键帧。Android 只提供 AAC 和控制通道，板上 FFmpeg 将 AAC 转为 Opus。硬编准备失败时不会切换到安卓软编。
 - 备份原脚本后，在 `/opt/scrmux` 下用 `patch --dry-run --fuzz=0 -p0` 检查 `deploy/ark/adb-user.patch`，匹配后再去掉 `--dry-run` 应用。它只把开机和重连脚本的 ADB 客户端改为 `setpriv` 降权，避免每次巡检启动 PAM 登录会话。ADB 服务端使用 `-L tcp:端口`，不加 `-a`；用 `ss -lntp` 确认它只监听回环地址。
 
 ## 编译与检查
 
-在昆山独占节点选择 GLIBC 2.33，先以 `getconf GNU_LIBC_VERSION` 核验。依赖在登录节点按现有清单预取并核对完整性，构建和缓存放在计算节点临时目录。用 Vite 构建 `web` 至 `public/console` 后再编译 Go，避免嵌入空面板。运行 `go test ./sdriver/scrcpy ./nexus ./webservice ./integration/ark`，以 `CGO_ENABLED=0 GOOS=linux GOARCH=arm64` 构建主程序和 `go test -c -o ark-check ./integration/ark`。产物不需要板端安装 Go 或 Node。升级内嵌 scrcpy-server 时同步更新 `sdriver/scrcpy/config.go` 的协议声明和 JAR，重新验证音频、触控和加入。
+在 GitHub Actions 选择「方舟面板与硬编验证」，或推送 `custom`。工作流构建控制台、运行 Chromium 模拟设备交互、Python 协议和 Go 测试，并生成 `scrmux-ark-arm64`。部署前对照工作流日志核验 SHA256，并为下载的 `scrmux` 恢复可执行权限。模拟测试不覆盖板端真实 GPU、硬编吞吐和手机浏览器权限。
 
 ```bash
 systemctl status scrmux-ark --no-pager

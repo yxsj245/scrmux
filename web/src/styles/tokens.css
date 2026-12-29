@@ -77,5 +77,10 @@ button {
     font-family: 'Material Symbols Rounded';
     font-size: 20px;
     line-height: 1;
+    display: inline-block;
+    inline-size: 1em;
+    overflow: hidden;
+    white-space: nowrap;
+    pointer-events: none;
     user-select: none;
 }

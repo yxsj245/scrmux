@@ -41,11 +41,13 @@ jobs:
           path: output/playwright/
           if-no-files-found: ignore
       - name: 测试服务和驱动
+        if: '!cancelled()'
         run: go test ./sdriver/scrcpy ./nexus ./webservice ./integration/ark
       - name: 构建板端程序
         run: |
           mkdir dist
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o dist/scrmux .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go test -c -o dist/ark-check ./integration/ark
           cp deploy/ark/redroid-mpp.py deploy/ark/supervisor.py doc/ark.md dist/
           sha256sum dist/*
       - uses: actions/upload-artifact@main
