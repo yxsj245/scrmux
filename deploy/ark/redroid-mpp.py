@@ -38,6 +38,10 @@ def checked_size(width, height):
     return width, height
 
 
+def aligned_rows(height):
+    return (height + 15) & ~15
+
+
 def physical(size, rotation):
     return size[::-1] if rotation % 2 else size
 
@@ -71,7 +75,7 @@ class Encoder:
         cfg = P()
         check(m.mpp_enc_cfg_init(ref(cfg)), '创建编码参数')
         check(control(self.ctx, 0x320002, cfg), '读取编码参数')
-        layout = dict(width=width, height=height, hor_stride=stride, ver_stride=(height + 15) & ~15)
+        layout = dict(width=width, height=height, hor_stride=stride, ver_stride=aligned_rows(height))
         params = {f'prep:{key}': value for key, value in layout.items()}
         params.update({'prep:format': RGBA, 'prep:rotation': rotation, 'rc:mode': 1, 'rc:gop': fps,
                        'rc:bps_target': bitrate, 'rc:bps_max': bitrate * 17 // 16,
@@ -336,14 +340,16 @@ def capture(container, library, bitrate, display_socket, fps, web, out, geometry
                     layout = width, height, stride, snapshot
                     if (fields[:3] != (12, 1, 12) or fmt != 1 or not 0 < width <= 4096 or
                             not 0 < height <= 4096 or (width | height) & 1 or
-                            not width * 4 <= stride <= 16384 or stride * ((height + 15) & ~15) > size or any(fields[11:16])):
-                        raise RuntimeError('DMA-BUF 格式或对齐容量不支持 MPP 直通，请调整留白后重试')
+                            not width * 4 <= stride <= 16384 or any(fields[11:16])):
+                        raise RuntimeError('DMA-BUF 格式不支持 MPP 直通，请检查合成器后重试')
                     if (video_width, video_height) != (physical_width, physical_height):
                         if web and encoder is None:
                             continue
                         raise RuntimeError('硬编帧与安卓主屏幕不一致，已停止以免触控错位')
                     if crop != (width, height) or (logical_width, logical_height) != (video_width, video_height):
                         raise RuntimeError('画面与触控不一致，不能使用 CPU 缩放，请恢复原生尺寸')
+                    if stride * aligned_rows(height) > size:
+                        raise RuntimeError(f'{width}×{height} 缓冲仅容纳 {size // stride} 行，MPP 直通需要 {aligned_rows(height)} 行，请调整窗口尺寸后重试')
                     first = encoder is None or initial != layout
                     if first:
                         if encoder is not None:

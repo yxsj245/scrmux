@@ -28,6 +28,12 @@ class DisplayTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 mpp.verify_gpu(name)
 
+    def test_board_layouts(self):
+        self.assertEqual(mpp.aligned_rows(2160), 2160)
+        self.assertLessEqual(mpp.aligned_rows(1080) * 9600, 10452992)
+        self.assertGreater(mpp.aligned_rows(1250) * 10240, 12906496)
+        self.assertGreater(mpp.aligned_rows(900) * 5760, 5230592)
+
     def test_mode_socket(self):
         with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as server:
             path = tmp + '/mode'

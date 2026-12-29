@@ -175,6 +175,10 @@ function createConfigStore() {
     };
   }
 
+  function arkProtocol(uuid: string) {
+    return getDeviceEntry(uuid).universal.protocol_transport === 'webrtc' ? 'webrtc' : 'websocket';
+  }
+
   function saveDeviceConfig(
     uuid: string,
     universalOverrides: Record<string, unknown>,
@@ -338,6 +342,7 @@ function createConfigStore() {
     setUniversalDefaults,
     resetUniversalDefaults,
     getDeviceEntry,
+    arkProtocol,
     getDriverFormValues,
     saveDeviceConfig,
     resetDeviceConfig,

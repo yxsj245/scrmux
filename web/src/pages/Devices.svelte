@@ -95,6 +95,7 @@
       device.device_uuid,
       device.device_type,
     );
+    if (device.ark_adaptive) combined.protocol_transport = configStore.arkProtocol(device.device_uuid);
     const url = buildStreamUrl(device, status, combined);
     if (device.ark_adaptive) {
       streamUrl = url;
@@ -308,7 +309,7 @@
         <DeviceCard
           {device}
           status={devicesStore.streamingMap.get(device.device_uuid)}
-          configSummary={device.ark_adaptive ? `${configStore.getMergedConfig(device.device_uuid, device.device_type).combined.video_bit_rate ?? 8} Mbps` : configStore.formatConfigSummary(
+          configSummary={device.ark_adaptive ? `${configStore.arkProtocol(device.device_uuid) === 'webrtc' ? 'WebRTC' : 'WebSocket'} · ${configStore.getMergedConfig(device.device_uuid, device.device_type).combined.video_bit_rate ?? 8} Mbps` : configStore.formatConfigSummary(
             device.device_uuid,
             device.device_type,
           )}

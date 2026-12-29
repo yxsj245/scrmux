@@ -72,7 +72,7 @@ export function buildStreamUrl(
         ? String(device.device_port)
         : '',
     ...(device.ark_adaptive ? {
-      protocol_transport: 'websocket',
+      protocol_transport: mergedConfig.protocol_transport === 'webrtc' ? 'webrtc' : 'websocket',
       video_codec: 'h264', audio_codec: 'opus',
       video: true, audio: true, control: true,
       video_bit_rate: mergedConfig.video_bit_rate ?? 8,

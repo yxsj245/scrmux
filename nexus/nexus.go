@@ -152,12 +152,16 @@ func (n *Nexus) BindViewSessionToRemote(sessionID, remoteUUID string) error {
 	v.inputEventHandler = driver.SendEvent
 	v.deviceCaps = driver.Capabilities()
 	n.Unlock()
-	if d, ok := driver.(*scrcpy.ScrcpyDriver); ok && d.ArkDone() != nil && v.WSConn != nil {
+	if d, ok := driver.(*scrcpy.ScrcpyDriver); ok && d.ArkDone() != nil && v.ConnectionConfig.WSConn != nil {
+		if v.ConnectionConfig.Protocol == consts.PROTOCOL_TYPE_WEBRTC {
+			// 握手已读完，WebRTC 仅通过信令套接字接收尺寸，输入仍走数据通道。
+			go v.readWebSocketControlMessages(n)
+		}
 		go func() {
 			select {
 			case <-v.Done():
 			case <-d.ArkDone():
-				v.arkError(d.ArkFailure())
+				v.WriteSignal("error", d.ArkFailure())
 				n.CloseViewSession(sessionID)
 			}
 		}()
@@ -262,6 +266,7 @@ func (v *ViewSession) ConnectToNexus(n *Nexus, config ConnectionConfig, wsConn *
 	if v.isMCP {
 		log.Fatal("MCP SESSION")
 	}
+	config.WSConn = wsConn
 	v.ConnectionConfig = config
 	switch config.Protocol {
 	case consts.PROTOCOL_TYPE_WEBRTC:
@@ -433,7 +438,7 @@ func (v *ViewSession) ConnectToNexus(n *Nexus, config ConnectionConfig, wsConn *
 
 func (v *ViewSession) readWebSocketControlMessages(n *Nexus) {
 	for {
-		mtype, message, err := v.WSConn.ReadMessage()
+		mtype, message, err := v.ConnectionConfig.WSConn.ReadMessage()
 		if err != nil {
 			log.Printf("Error reading WebSocket message: %v", err)
 			n.CloseViewSession(v.SessionID)
@@ -444,10 +449,13 @@ func (v *ViewSession) readWebSocketControlMessages(n *Nexus) {
 			const prefix = "ark-size:"
 			if len(message) >= len(prefix) && string(message[:len(prefix)]) == prefix {
 				if err := n.resizeArk(v, string(message[len(prefix):])); err != nil {
-					v.arkError(err.Error())
+					v.WriteSignal("error", err.Error())
 				}
 			}
 		case websocket.BinaryMessage:
+			if v.ConnectionConfig.Protocol != consts.PROTOCOL_TYPE_WEBSOCKET {
+				continue
+			}
 			if err := v.handleInputMessage(message); err != nil {
 				log.Printf("Error handling binary WebSocket message: %v", err)
 			}
@@ -455,10 +463,10 @@ func (v *ViewSession) readWebSocketControlMessages(n *Nexus) {
 	}
 }
 
-func (v *ViewSession) arkError(reason string) {
+func (v *ViewSession) WriteSignal(status, message string) {
 	v.wsWriteMutex.Lock()
 	defer v.wsWriteMutex.Unlock()
-	_ = v.WSConn.WriteJSON(map[string]string{"status": "error", "message": reason})
+	_ = v.ConnectionConfig.WSConn.WriteJSON(map[string]string{"status": status, "message": message})
 }
 
 func (n *Nexus) resizeArk(v *ViewSession, size string) error {

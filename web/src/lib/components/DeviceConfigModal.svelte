@@ -56,6 +56,7 @@
       const entry = configStore.getDeviceEntry(device.device_uuid);
       // 通用区仅回填本设备的显式覆盖值，留空项自动继承全局设置
       universalOverrides = { ...entry.universal };
+      if (device.ark_adaptive) universalOverrides.protocol_transport = configStore.arkProtocol(device.device_uuid);
       // 驱动区回填设备值或驱动默认值
       driverValues = { ...configStore.getDriverFormValues(device.device_uuid, device.device_type) };
       loading = false;
@@ -80,7 +81,7 @@
   function handleReset() {
     if (!device) return;
     configStore.resetDeviceConfig(device.device_uuid);
-    universalOverrides = {};
+    universalOverrides = device.ark_adaptive ? { protocol_transport: configStore.arkProtocol(device.device_uuid) } : {};
     driverValues = { ...configStore.getDriverFormValues(device.device_uuid, device.device_type) };
     toast.show(i18n.t('devices.config_reset'));
   }
@@ -128,7 +129,12 @@
     </div>
   {:else}
     <div class="sections">
-      {#if !device?.ark_adaptive}
+      {#if device?.ark_adaptive}
+        <SchemaForm schema={[{
+          name: 'protocol_transport', type: 'select', label: '传输协议',
+          options: [{ value: 'websocket', label: 'WebSocket' }, { value: 'webrtc', label: 'WebRTC' }],
+        }]} bind:values={universalOverrides} />
+      {:else}
       <section>
         <h3>{i18n.t('devices.config_universal_title')}</h3>
         <SchemaForm

@@ -131,7 +131,10 @@ export async function StartSession() {
 
     // 主屏硬编在连接前确定渲染尺寸，加入已有串流时不改变尺寸。
     try {
-        display = await preparePhoneStretch(sessionConfig, size => SendPacket('ark-size:' + size));
+        // 尺寸协商复用信令连接，不依赖 WebRTC 数据通道的打开时机。
+        display = await preparePhoneStretch(sessionConfig, size => {
+            if (wsConnection?.readyState === WebSocket.OPEN) wsConnection.send('ark-size:' + size);
+        });
     } catch (error) {
         pluginManager.setSessionState('no-signal', { reason: 'error', message: error.message });
         ShowToast(error.message, 6000);

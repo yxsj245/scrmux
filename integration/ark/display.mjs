@@ -19,6 +19,9 @@ try {
             if (path === '/api/device/list') return route.fulfill({ json: { devices: [{
                 ark_adaptive: true, device_id: 'test', device_uuid: 'test', device_type: 'android', device_availability: 'online',
             }] } });
+            if (path === '/api/device/configDescription' && url.searchParams.get('device_type') === 'universal') {
+                return route.fulfill({ json: [{ name: 'protocol_transport', type: 'select', default: 'webrtc', options: ['webrtc', 'websocket'] }] });
+            }
             if (path === '/api/device/configDescription') return route.fulfill({ json: [
                 { name: 'video_bit_rate', type: 'slider', default: 8, min: 1, max: 100 },
                 { name: 'video_quality', type: 'select', options: ['1080p'] },
@@ -61,7 +64,20 @@ try {
             await page.locator('.gear-btn').click();
             await page.locator('#param-video_bit_rate').waitFor();
             assert.equal(await page.locator('#param-video_quality').count(), 0);
+            const protocol = page.getByLabel('传输协议', { exact: true });
+            assert.equal(await protocol.inputValue(), 'websocket');
             await page.screenshot({ path: `${output}/settings-${width}.png` });
+            if (width !== 1200) {
+                await protocol.selectOption('webrtc');
+                await page.locator('.btn-primary').filter({ hasText: '保存' }).click();
+                await page.reload();
+                await page.locator('.gear-btn').click();
+                assert.equal(await protocol.inputValue(), 'webrtc');
+                if (width === 390) {
+                    await page.locator('.btn-ghost').click();
+                    assert.equal(await protocol.inputValue(), 'websocket');
+                }
+            }
             await page.reload();
             await page.locator('.btn-start').tap();
             await page.waitForFunction(() => document.fullscreenElement?.classList.contains('ark-player'));
@@ -69,6 +85,7 @@ try {
             await frame.locator('#ark-display [role=status]').waitFor({state:'attached'});
             const child = page.frames().find(f => f.url().includes('/screen/test'));
             await child.waitForFunction(() => Boolean(window.control));
+            assert.equal(await child.evaluate(() => config.protocol_transport), width === 1440 ? 'webrtc' : 'websocket');
             await frame.locator('#ark-display summary').tap();
             assert.equal(await child.evaluate(() => config.new_display_resolution), `${width*dpr}x${height*dpr}`);
             assert.equal(await child.evaluate(() => renderSize(2400,1080,80,0)), '2320x1080');

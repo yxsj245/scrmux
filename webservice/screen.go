@@ -159,7 +159,7 @@ func (wm *WebMaster) handleScreenWS(c *gin.Context) {
 		return
 	}
 	if connectionConfig.Protocol == consts.PROTOCOL_TYPE_WEBRTC {
-		conn.WriteJSON(map[string]any{"status": "complete", "message": "WebRTC connection established"})
+		viewSession.WriteSignal("complete", "WebRTC 连接已建立")
 	}
 	viewSession.PushingAVM() // 启动独立协程处理视频/音频缓存队列，避免阻塞 pumpRemote
 }
