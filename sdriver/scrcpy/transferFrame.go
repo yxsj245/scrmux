@@ -67,8 +67,10 @@ func (da *ScrcpyDriver) convertVideoFrame() {
 				da.cacheMutex.Lock()
 				da.LastSPS, da.LastPPS, da.LastIDR = nil, nil, nil
 				da.cacheMutex.Unlock()
-				if want := da.ark.requested.Load(); want == nil || *geometry == *want {
+				if geometry.matches(da.ark.requested.Load()) {
 					da.arkGeo.Store(geometry)
+				} else {
+					da.arkGeo.Store(nil)
 				}
 				width = geometry.width
 				height = geometry.height

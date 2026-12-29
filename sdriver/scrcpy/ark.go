@@ -201,6 +201,10 @@ type arkGeometry struct {
 
 type arkGeometryState = atomic.Pointer[arkGeometry]
 
+func (g arkGeometry) matches(want *arkGeometry) bool {
+	return want == nil || g == *want || g == (arkGeometry{want.height, want.width, want.touchHeight, want.touchWidth})
+}
+
 // arkParseGeometry 校验并解析 MPP 的 12 字节头 + 8 字节附带尺寸。校验条件与
 // 旧 bridge.py 一致：画面不得大于触控区域，长宽比误差不超过 2 像素。
 func arkParseGeometry(header, extra []byte) (*arkGeometry, error) {

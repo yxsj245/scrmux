@@ -42,6 +42,10 @@ def aligned_rows(height):
     return (height + 15) & ~15
 
 
+class InsufficientRows(RuntimeError):
+    pass
+
+
 def physical(size, rotation):
     return size[::-1] if rotation % 2 else size
 
@@ -268,16 +272,20 @@ def run_modes(container, mode_socket, native, current, requested, capture_mode):
     try:
         while requested:
             # 关闭旧采集连接后再发模式请求，避免 HWC 等待旧帧确认时无法重绘。
-            for _ in range(3):
-                target = physical(requested, current[0])
+            target = physical(requested, current[0])
+            for attempt in range(2):
                 changed |= target != native
                 set_mode(mode_socket, target)
                 current = wait_mode(container, target)
-                if current[1:3] == requested:
+                # 应用可指定与客户端相反的方向，不再反复切换物理屏追逐逻辑方向。
+                try:
+                    requested = capture_mode(current)
                     break
-            else:
-                raise RuntimeError('安卓方向持续变化，请锁定方向后重新连接')
-            requested = capture_mode(current)
+                except InsufficientRows:
+                    if attempt or target[0] == target[1]:
+                        raise
+                    # 只交换物理长短边，重新校验另一种布局，不缩放、不放宽容量限制。
+                    target = target[::-1]
             if requested:
                 current = display_geometry(container)
     finally:
@@ -290,7 +298,7 @@ def run_modes(container, mode_socket, native, current, requested, capture_mode):
 
 def capture(container, library, bitrate, display_socket, fps, web, out, geometry):
     encoder = None
-    requested = geometry[1:3]
+    source = geometry[5]
     stop = threading.Event()
     last_idr = 0
 
@@ -320,8 +328,6 @@ def capture(container, library, bitrate, display_socket, fps, web, out, geometry
                     return read_resize() if web else None
                 if watcher.done():
                     watcher.result()  # 查询失败时停止，不沿用不可信的触控尺寸。
-                if web and geometry[1:3] != requested:
-                    return requested
                 if encoder is None and time.monotonic() >= first_deadline:
                     raise RuntimeError('合成器没有送出首帧，请检查显示状态后重试')
                 if hwc not in ready:
@@ -333,9 +339,11 @@ def capture(container, library, bitrate, display_socket, fps, web, out, geometry
                     size = os.fstat(fd).st_size
                     # 本帧只读取一次，避免方向更新后编码参数和包头来自两次采样。
                     snapshot = geometry
-                    if web and snapshot[1:3] != requested:
-                        return requested
                     rotation, logical_width, logical_height, physical_width, physical_height, crop = snapshot
+                    if web and (width, height) != source:
+                        if encoder is None:
+                            continue
+                        raise RuntimeError('合成缓冲尺寸意外改变，已暂停采集以免触控错位')
                     video_width, video_height = (height, width) if rotation % 2 else (width, height)
                     layout = width, height, stride, snapshot
                     if (fields[:3] != (12, 1, 12) or fmt != 1 or not 0 < width <= 4096 or
@@ -349,7 +357,7 @@ def capture(container, library, bitrate, display_socket, fps, web, out, geometry
                     if crop != (width, height) or (logical_width, logical_height) != (video_width, video_height):
                         raise RuntimeError('画面与触控不一致，不能使用 CPU 缩放，请恢复原生尺寸')
                     if stride * aligned_rows(height) > size:
-                        raise RuntimeError(f'{width}×{height} 缓冲仅容纳 {size // stride} 行，MPP 直通需要 {aligned_rows(height)} 行，请调整窗口尺寸后重试')
+                        raise InsufficientRows(f'{width}×{height} 缓冲仅容纳 {size // stride} 行，MPP 直通需要 {aligned_rows(height)} 行，请调整窗口尺寸后重试')
                     first = encoder is None or initial != layout
                     if first:
                         if encoder is not None:

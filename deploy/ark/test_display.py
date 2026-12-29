@@ -63,6 +63,25 @@ class DisplayTest(unittest.TestCase):
                 patch.object(mpp, 'display_geometry', side_effect=[(1, 2400, 1080, 2400, 1080, (1080, 2400)), ready]):
             self.assertEqual(mpp.wait_mode('test', (1080, 2320)), ready)
 
+    def test_game_rotation_and_safe_transpose(self):
+        native = (1600, 2560)
+        start = (0, *native, *native, native)
+        size = (1154, 2510)
+        game = (1, *size[::-1], *size[::-1], size)
+        with patch.object(mpp, 'set_mode') as change, patch.object(mpp.signal, 'signal'), \
+                patch.object(mpp, 'wait_mode', side_effect=[game, start]):
+            seen = []
+            mpp.run_modes('test', '/mode', native, start, size, seen.append)
+            self.assertEqual(seen, [game])
+            self.assertEqual([c.args[1] for c in change.call_args_list], [size, native])
+        with patch.object(mpp, 'set_mode') as change, patch.object(mpp.signal, 'signal'), \
+                patch.object(mpp, 'wait_mode', side_effect=[(0, *size[::-1], *size[::-1], size[::-1]), game, start]):
+            def capture(geo):
+                if geo[5] != size:
+                    raise mpp.InsufficientRows('模拟行数不足')
+            mpp.run_modes('test', '/mode', native, start, size[::-1], capture)
+            self.assertEqual([c.args[1] for c in change.call_args_list], [size[::-1], size, native])
+
     def test_resize_and_restore(self):
         native = (1600, 2560)
 

@@ -35,14 +35,21 @@ export async function preparePhoneStretch(config, send) {
     } catch { /* 禁用本地存储时仅在当前页面保留 */ }
 
     let master = false, stopped = false;
-    let actual = '', desired = '', pending = '';
+    let actual = '', desired = '', pending = '', requested = '';
     let timer, timeout;
     function error(message) {
         warning.textContent = message;
         panel.open = true;
     }
     function sync() {
-        if (stopped || !master || !actual || !desired || pending || desired === actual) return;
+        if (stopped || !master || !actual || !desired || pending || desired === requested) return;
+        requested = desired;
+        if (desired === actual) return;
+        // 仅交换长短边时，强制横屏的应用可能保持原输出，不会再触发尺寸事件。
+        if (desired === actual.split('x').reverse().join('x')) {
+            send(desired);
+            return;
+        }
         pending = desired;
         box.toggleAttribute('data-switching', true);
         status.textContent = '切换中…';
@@ -86,7 +93,7 @@ export async function preparePhoneStretch(config, send) {
     if (config.join !== 'true') {
         if (!desired) throw Error(warning.textContent || '暂时无法读取画面尺寸，请重试。');
         config.new_display = 'true';
-        config.new_display_resolution = desired;
+        requested = config.new_display_resolution = desired;
     } else {
         delete config.new_display;
         delete config.new_display_resolution;
@@ -101,7 +108,7 @@ export async function preparePhoneStretch(config, send) {
         },
         frame(width, height) {
             actual = `${width}x${height}`;
-            if (pending && actual !== pending) return;
+            if (pending && actual !== pending && `${height}x${width}` !== pending) return;
             clearTimeout(timeout);
             pending = '';
             box.removeAttribute('data-switching');

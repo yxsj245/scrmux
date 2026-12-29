@@ -57,6 +57,18 @@ func TestArkDynamicSize(t *testing.T) {
 	}
 }
 
+func TestArkAppRotation(t *testing.T) {
+	want := &arkGeometry{1154, 2510, 1154, 2510}
+	rotated := arkGeometry{2510, 1154, 2510, 1154}
+	if !rotated.matches(want) || !want.matches(want) {
+		t.Fatal("游戏横竖屏切换应保持触控")
+	}
+	rotated.touchWidth = 2490
+	if rotated.matches(want) {
+		t.Fatal("不能接受触控区域未同步的画面")
+	}
+}
+
 func TestArkPrepareConn(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

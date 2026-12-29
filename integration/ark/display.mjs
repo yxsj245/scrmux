@@ -66,7 +66,7 @@ try {
             assert.equal(await page.locator('#param-video_quality').count(), 0);
             const protocol = page.getByLabel('传输协议', { exact: true });
             assert.equal(await protocol.inputValue(), 'websocket');
-            await page.screenshot({ path: `${output}/settings-${width}.png` });
+            await page.screenshot({ path: `${output}/settings-${width}.png`, animations: 'disabled' });
             if (width !== 1200) {
                 await protocol.selectOption('webrtc');
                 await page.locator('.btn-primary').filter({ hasText: '保存' }).click();
@@ -88,6 +88,12 @@ try {
             assert.equal(await child.evaluate(() => config.protocol_transport), width === 1440 ? 'webrtc' : 'websocket');
             await frame.locator('#ark-display summary').tap();
             assert.equal(await child.evaluate(() => config.new_display_resolution), `${width*dpr}x${height*dpr}`);
+            await child.evaluate(() => {
+                const [w, h] = config.new_display_resolution.split('x').map(Number);
+                control.frame(h, w);
+                control.frame(w, h);
+            });
+            assert.equal(await child.evaluate(() => updates.length), 0);
             assert.equal(await child.evaluate(() => renderSize(2400,1080,80,0)), '2320x1080');
             await assert.rejects(child.evaluate(() => renderSize(3841,2160,0,0)), /3840/);
             const slider = frame.locator('input').first();
@@ -100,7 +106,12 @@ try {
             const left = Number(await slider.inputValue());
             assert(left > 0);
             assert.equal(await child.evaluate(() => updates[0]), `${width*dpr-left}x${height*dpr}`);
-            await child.evaluate(() => control.frame(...updates[0].split('x').map(Number)));
+            await child.evaluate(() => {
+                const [w, h] = updates[0].split('x').map(Number);
+                control.frame(h, w);
+                if (document.querySelector('#screen-container').hasAttribute('data-switching')) throw Error('旋转后触控仍被禁用');
+                control.frame(w, h);
+            });
             const canvas = await frame.locator('#canvas-2d').boundingBox();
             assert.deepEqual(await child.evaluate(() => Array.from(document.querySelector('#canvas-2d')
                 .getContext('2d').getImageData(24, 24, 1, 1).data)), [35,68,74,255]);
@@ -169,7 +180,10 @@ try {
     try {
         await page.goto('http://board.test/screen/test?device_uuid=test&device_id=test&protocol_transport=websocket&video_codec=h264&audio_codec=opus');
         assert(await page.evaluate(() => !isSecureContext && typeof VideoDecoder === 'undefined'));
-        await page.waitForFunction(() => document.querySelector('#ark-video')?.currentTime > 0);
+        await page.waitForFunction(() => {
+            const video = document.querySelector('#ark-video');
+            return video?.currentTime > 0 && video.videoWidth === 960 && video.videoHeight === 540;
+        });
         assert.equal(await page.locator('#ark-display [role=status]').textContent(), '960 × 540');
         assert.deepEqual(await page.locator('#input-surface').boundingBox(), await page.locator('#ark-video').boundingBox());
         await page.screenshot({ path: `${output}/http-webrtc.png` });
