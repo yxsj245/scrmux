@@ -62,7 +62,7 @@
         <div class="meta">
           <div class="label-line">
             <label class="label" for={`param-${param.name}`}>
-              {i18n.t(param.name)}
+              {param.label || i18n.t(param.name)}
             </label>
             {#if allowEmptyInherit && !isInherited}
               <span class="override-badge">{i18n.t('devices.config_overridden')}</span>

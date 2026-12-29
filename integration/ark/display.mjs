@@ -6,8 +6,8 @@ const output = 'output/playwright';
 await mkdir(output, { recursive: true });
 const browser = await chromium.launch();
 try {
-    for (const [width, height, dpr] of [[1200, 540, 2], [1440, 900, 1]]) {
-        const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: dpr, hasTouch: true });
+    for (const [width, height, dpr] of [[1200, 540, 2], [1440, 900, 1], [390, 844, 3]]) {
+        const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: dpr, hasTouch: true, locale: 'zh-CN' });
         page.setDefaultTimeout(8000);
         page.on('pageerror', e => console.error(e.message));
         const origin = 'https://console.test';
@@ -35,6 +35,19 @@ try {
                     window.updates = [];
                     window.renderSize = renderSize;
                     window.control = await preparePhoneStretch(config, size => updates.push(size));
+                    const canvas = document.querySelector('#canvas-2d');
+                    const context = canvas.getContext('2d');
+                    const frame = control.frame;
+                    control.frame = (w, h) => {
+                        canvas.width = w;
+                        canvas.height = h;
+                        context.fillStyle = '#23444a';
+                        context.fillRect(0, 0, w, h);
+                        context.strokeStyle = '#70c6bf';
+                        context.lineWidth = 6;
+                        context.strokeRect(3, 3, w-6, h-6);
+                        frame(w, h);
+                    };
                     control.permission(7);
                     control.frame(...config.new_display_resolution.split('x').map(Number));
                 `);
@@ -72,11 +85,22 @@ try {
             assert.equal(await child.evaluate(() => updates[0]), `${width*dpr-left}x${height*dpr}`);
             await child.evaluate(() => control.frame(...updates[0].split('x').map(Number)));
             const canvas = await frame.locator('#canvas-2d').boundingBox();
-            assert.equal(canvas.x, left / dpr);
+            assert.deepEqual(await child.evaluate(() => Array.from(document.querySelector('#canvas-2d')
+                .getContext('2d').getImageData(24, 24, 1, 1).data)), [35,68,74,255]);
+            assert(Math.abs(canvas.x - left / dpr) < 0.02);
             assert.deepEqual(await frame.locator('#input-surface').boundingBox(), canvas);
             await page.screenshot({ path: `${output}/display-${width}.png` });
             await frame.locator('#ark-display button').tap();
             await child.waitForFunction(() => updates.length === 2);
+            await child.evaluate(() => {
+                control.frame(...updates[1].split('x').map(Number));
+                control.permission(6);
+            });
+            await frame.locator('input').last().press('ArrowRight');
+            assert.equal(await slider.inputValue(), '0');
+            await child.evaluate(() => new Promise(resolve => setTimeout(resolve, 300)));
+            assert.equal(await child.evaluate(() => updates.length), 2);
+            assert.equal(await frame.locator('input').last().inputValue(), '2');
             await page.locator('.leave').tap();
             await page.locator('.ark-player iframe').waitFor({state:'detached'});
         } catch (e) {

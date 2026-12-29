@@ -33,11 +33,8 @@
     fullscreenFailed = false;
   }
 
-  function handlePlayerMessage(event: MessageEvent) {
-    if (!streamUrl || event.origin !== location.origin ||
-        event.source !== player.querySelector("iframe")?.contentWindow) return;
-    if (event.data === "ark-close") closePlayer();
-    if (event.data === "ark-fullscreen") void enterFullscreen();
+  function syncFullscreen() {
+    if (streamUrl) fullscreenFailed = !document.fullscreenElement;
   }
   let addMenuWrap: HTMLDivElement | undefined = $state();
 
@@ -143,13 +140,14 @@
   }
 </script>
 
-<svelte:window onclick={handleWindowClick} onmessage={handlePlayerMessage} />
+<svelte:window onclick={handleWindowClick} />
+<svelte:document onfullscreenchange={syncFullscreen} />
 
 <div bind:this={player} class="ark-player" hidden={!streamUrl}>
   {#if streamUrl}
     <iframe title="方舟串流" src={streamUrl} allow="fullscreen; autoplay; clipboard-read; clipboard-write"></iframe>
     {#if fullscreenFailed}
-      <button class="retry" onclick={enterFullscreen}>全屏申请失败，点击重试</button>
+      <button class="retry" onclick={enterFullscreen} title="进入全屏" aria-label="进入全屏"><span class="icon" aria-hidden="true">fullscreen</span></button>
     {/if}
     <button class="leave" title="退出串流" aria-label="退出串流" onclick={closePlayer}>
       <span class="icon" aria-hidden="true">close</span>
@@ -421,7 +419,7 @@
     background: rgb(20 23 27 / 85%); color: white; border: 0; border-radius: 8px;
   }
   .leave { right: max(6px, env(safe-area-inset-right)); width: 44px; display: grid; place-items: center; }
-  .retry { left: 50%; transform: translateX(-50%); padding: 0 12px; font-size: 13px; }
+  .retry { right: max(56px, calc(env(safe-area-inset-right) + 56px)); width: 44px; display: grid; place-items: center; }
   .page {
     display: flex;
     flex-direction: column;

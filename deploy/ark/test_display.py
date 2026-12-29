@@ -56,3 +56,28 @@ class DisplayTest(unittest.TestCase):
         with patch.object(mpp.subprocess, 'check_output', return_value=dump), \
                 patch.object(mpp, 'display_geometry', side_effect=[(1, 2400, 1080, 2400, 1080, (1080, 2400)), ready]):
             self.assertEqual(mpp.wait_mode('test', (1080, 2320)), ready)
+
+    def test_resize_and_restore(self):
+        native = (1600, 2560)
+
+        def geometry(_, size):
+            return (1, *size[::-1], *size[::-1], size)
+
+        for fail in (False, True):
+            with patch.object(mpp, 'set_mode') as change, patch.object(mpp, 'wait_mode', geometry), \
+                    patch.object(mpp, 'display_geometry', return_value=geometry(None, (1080, 2400))), \
+                    patch.object(mpp.signal, 'signal'):
+                def capture(geo):
+                    if geo[1:3] == (2400, 1080):
+                        return 2320, 1080
+                    self.assertEqual(geo[1:3], (2320, 1080))
+                    if fail:
+                        raise RuntimeError('模拟硬编失败')
+
+                args = ('test', '/mode', native, geometry(None, native), (2400, 1080), capture)
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, '模拟硬编失败'):
+                        mpp.run_modes(*args)
+                else:
+                    mpp.run_modes(*args)
+                self.assertEqual([c.args[1] for c in change.call_args_list], [(1080, 2400), (1080, 2320), native])

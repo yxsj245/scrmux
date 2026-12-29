@@ -26,7 +26,8 @@
   const drvSchema = $derived.by(() => {
     if (!device) return [];
     const fields = configStore.schemas.get(device.device_type.toLowerCase()) || [];
-    return device.ark_adaptive ? fields.filter((field) => field.name === 'video_bit_rate') : fields;
+    return device.ark_adaptive ? fields.filter((field) => field.name === 'video_bit_rate')
+      .map(field => ({ ...field, label: '视频码率', unit: 'Mbps', description: '' })) : fields;
   });
   const globalFallbackValues = $derived(configStore.getUniversalDefaults());
 

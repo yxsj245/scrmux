@@ -31,9 +31,9 @@ var (
 // arkSession 是板端 MPP 直连模式的会话参数。该模式只在 ARK_VIDEO 指向 Unix
 // 套接字、且设备地址是本机回环端口时启用；其它设备仍走原有 ADB 路径。
 type arkSession struct {
-	socket string
-	port   string
-	failure atomic.Pointer[string]
+	socket    string
+	port      string
+	failure   atomic.Pointer[string]
 	requested atomic.Pointer[arkGeometry]
 }
 

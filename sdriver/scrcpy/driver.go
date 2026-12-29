@@ -34,6 +34,7 @@ type ScrcpyDriver struct {
 	videoBuffer atomic.Pointer[videoLinearBuffer]
 	audioBuffer *comm.LinearBuffer
 
+	metaMu     sync.RWMutex
 	mediaMeta  sdriver.MediaMeta
 	deviceName string
 
@@ -532,6 +533,8 @@ func (da *ScrcpyDriver) updateVideoMetaFromSPS(sps []byte, codec string) {
 }
 
 func (da *ScrcpyDriver) updateSize(width, height uint32) {
+	da.metaMu.Lock()
+	defer da.metaMu.Unlock()
 	if da.mediaMeta.Width == width && da.mediaMeta.Height == height {
 		return
 	}

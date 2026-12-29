@@ -107,6 +107,8 @@ func (sd *ScrcpyDriver) Capabilities() sdriver.DriverCaps {
 }
 
 func (sd *ScrcpyDriver) MediaMeta() sdriver.MediaMeta {
+	sd.metaMu.RLock()
+	defer sd.metaMu.RUnlock()
 	return sd.mediaMeta
 }
 

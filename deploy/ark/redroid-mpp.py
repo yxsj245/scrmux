@@ -198,7 +198,15 @@ def wait_mode(container, target):
 
 def read_resize():
     with socket.fromfd(0, socket.AF_UNIX, socket.SOCK_STREAM) as control:
-        packet = control.recv(8, socket.MSG_WAITALL)
+        packet = bytearray()
+        deadline = time.monotonic() + 3
+        while len(packet) < 8:
+            if not select.select([control], [], [], max(0, deadline - time.monotonic()))[0]:
+                raise RuntimeError('等待尺寸请求超时，请重连')
+            part = control.recv(8 - len(packet))
+            if not part:
+                break
+            packet.extend(part)
     if not packet:
         return None
     if len(packet) != 8:
@@ -243,30 +251,35 @@ def stream(container, library, bitrate, lock_path):
     current = wait_mode(container, native)
     display = os.environ.get('REDROID_WEB_DISPLAY')
     requested = checked_size(*map(int, display.split('x'))) if display else current[1:3]
-    target = native
-
     def terminate(*_):
         raise InterruptedError('串流结束或输出超时')
     signal.signal(signal.SIGTERM, terminate)
     signal.signal(signal.SIGALRM, terminate)
+    run_modes(container, mode_socket, native, current, requested,
+              lambda geo: capture(container, library, bitrate, display_socket, fps, web, out, geo))
+
+
+def run_modes(container, mode_socket, native, current, requested, capture_mode):
+    changed = False
     try:
         while requested:
             # 关闭旧采集连接后再发模式请求，避免 HWC 等待旧帧确认时无法重绘。
             for _ in range(3):
                 target = physical(requested, current[0])
+                changed |= target != native
                 set_mode(mode_socket, target)
                 current = wait_mode(container, target)
                 if current[1:3] == requested:
                     break
             else:
                 raise RuntimeError('安卓方向持续变化，请锁定方向后重新连接')
-            requested = capture(container, library, bitrate, display_socket, fps, web, out, current)
+            requested = capture_mode(current)
             if requested:
                 current = display_geometry(container)
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        if target != native:
+        if changed:
             set_mode(mode_socket, native)
             wait_mode(container, native)
 
@@ -316,6 +329,8 @@ def capture(container, library, bitrate, display_socket, fps, web, out, geometry
                     size = os.fstat(fd).st_size
                     # 本帧只读取一次，避免方向更新后编码参数和包头来自两次采样。
                     snapshot = geometry
+                    if web and snapshot[1:3] != requested:
+                        return requested
                     rotation, logical_width, logical_height, physical_width, physical_height, crop = snapshot
                     video_width, video_height = (height, width) if rotation % 2 else (width, height)
                     layout = width, height, stride, snapshot

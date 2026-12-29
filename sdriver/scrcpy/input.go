@@ -81,7 +81,8 @@ func (da *ScrcpyDriver) SendTouchEvent(e sdriver.TouchEvent) error {
 	normX := float64(e.PosX)
 	normY := float64(e.PosY)
 	// 将 0~65535 还原为当前视频流的真实像素坐标
-	width, height := da.mediaMeta.Width, da.mediaMeta.Height
+	meta := da.MediaMeta()
+	width, height := meta.Width, meta.Height
 	realX := uint32(math.Round((normX / 65535.0) * float64(width)))
 	realY := uint32(math.Round((normY / 65535.0) * float64(height)))
 	if da.ark != nil {
@@ -206,7 +207,8 @@ func (da *ScrcpyDriver) SendScrollEvent(e sdriver.ScrollEvent) {
 	normX := float64(e.PosX)
 	normY := float64(e.PosY)
 	// 将 0~65535 还原为当前视频流的真实像素坐标
-	width, height := da.mediaMeta.Width, da.mediaMeta.Height
+	meta := da.MediaMeta()
+	width, height := meta.Width, meta.Height
 	realX := uint32(math.Round((normX / 65535.0) * float64(width)))
 	realY := uint32(math.Round((normY / 65535.0) * float64(height)))
 	if da.ark != nil {
