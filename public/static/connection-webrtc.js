@@ -19,14 +19,25 @@ export function SendDataChannelPacket(packet, ordered = true) {
 }
 
 // Sets up the local WebRTC connection and returns the local SDP for signaling.
-export async function SetupLocal() {
+export async function SetupLocal(onVideoSize) {
     const pc = new RTCPeerConnection();
     peerConnection = pc;
     pc.ontrack = function (event) {
         if (event.track.kind === 'video') {
             console.log("Received remote video track:", event.track);
             const worker = StreamWorker();
-            if (typeof MediaStreamTrackProcessor !== "undefined") {
+            if (onVideoSize) {
+                // 普通 HTTP 下没有 WebCodecs，直接交给浏览器播放远端轨道。
+                const video = document.createElement('video');
+                video.id = 'ark-video';
+                video.muted = true;
+                video.playsInline = true;
+                video.autoplay = true;
+                video.onresize = video.onloadeddata = () => onVideoSize(video.videoWidth, video.videoHeight);
+                document.getElementById('canvas-2d').after(video);
+                video.srcObject = new MediaStream([event.track]);
+                video.play().catch(() => document.addEventListener('click', () => video.play(), { once: true }));
+            } else if (typeof MediaStreamTrackProcessor !== "undefined") {
                 const processor = new MediaStreamTrackProcessor({ track: event.track });
                 const readable = processor.readable;
                 worker.postMessage(
@@ -79,7 +90,7 @@ export async function SetupLocal() {
         HandleBinaryData(event.data);
     });
     const offer = await pc.createOffer();
-    pc.setLocalDescription(offer);
+    await pc.setLocalDescription(offer);
     return offer.sdp;
 }
 

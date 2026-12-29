@@ -315,7 +315,8 @@ body::before {
    ========================================================================= */
 
 #screen-container.scrmux-phone-stretch { background: black; }
-#screen-container.scrmux-phone-stretch :is(#canvas-2d, #canvas-sr, #input-surface) {
+#ark-video { pointer-events: none; }
+#screen-container.scrmux-phone-stretch :is(#canvas-2d, #canvas-sr, #input-surface, #ark-video) {
     position: absolute;
     left: var(--gap-l, 0px) !important;
     top: 0 !important;

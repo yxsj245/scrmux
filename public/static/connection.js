@@ -4,7 +4,7 @@ import { i18n } from '/static/i18n.js';
 import { HandleBinaryData } from './connection-handle-msg.js'
 import { SetupWebSocketTransport } from './connection-websocket.js'
 import { SetupLocal, SetRemoteDescription, SendDataChannelPacket } from './connection-webrtc.js';
-import { initAudioPipeline, syncAudioWithStreamWorker } from '/static/connection-audio.js';
+import { initAudioPipeline } from '/static/connection-audio.js';
 import { preparePhoneStretch } from './phone-stretch.js';
 
 import { Capability } from './sdk/capability.js';
@@ -135,7 +135,17 @@ export async function StartSession() {
         display = await preparePhoneStretch(sessionConfig, size => {
             if (wsConnection?.readyState === WebSocket.OPEN) wsConnection.send('ark-size:' + size);
         });
+        if (display && currentProtocol === 'websocket' && (!window.isSecureContext ||
+            typeof VideoDecoder !== 'function' || typeof AudioDecoder !== 'function' ||
+            typeof AudioWorkletNode !== 'function' || !getRemoteCanvas().transferControlToOffscreen)) {
+            currentProtocol = sessionConfig.protocol_transport = 'webrtc';
+            ShowToast('当前页面不支持 WebSocket 解码，本次使用 WebRTC。', 4500);
+        }
+        if (display && currentProtocol === 'webrtc' && typeof RTCPeerConnection !== 'function') {
+            throw Error('浏览器无法使用 WebRTC，请通过 HTTPS 使用支持 WebCodecs 的浏览器重试。');
+        }
     } catch (error) {
+        display?.stop();
         pluginManager.setSessionState('no-signal', { reason: 'error', message: error.message });
         ShowToast(error.message, 6000);
         return;
@@ -167,8 +177,14 @@ export async function StartSession() {
         console.log("WebSocket connection established.");
         const extra = {};
         if (currentProtocol == "webrtc") {
-            const localSDP = await SetupLocal();
-            extra.sdp = localSDP;
+            try {
+                extra.sdp = await SetupLocal(display ? showVideoSize : undefined);
+            } catch (error) {
+                const message = `WebRTC 初始化失败：${error.message}，请检查浏览器或使用 HTTPS 重试。`;
+                pluginManager.setSessionState('no-signal', { reason: 'error', message });
+                wsConnection.close();
+                return;
+            }
             if (sessionConfig.av_sync) extra.av_sync = sessionConfig.av_sync;
         }
         let dont_trust_remote_timestamp = false;
@@ -194,14 +210,23 @@ export async function StartSession() {
         wsConnection.send(JSON.stringify(remoteConfig));
         wsConnection.binaryType = "arraybuffer";
         wsConnection.onmessage = handleNexusHandshake;
-        initializeStreamWorker();
+        if (!display || currentProtocol !== 'webrtc') initializeStreamWorker();
     };
+}
+
+function showVideoSize(width, height) {
+    if (!width || !height) return;
+    const first = !currentVideoResolution;
+    currentVideoResolution = { width, height };
+    display?.frame(width, height);
+    pluginManager.setVideoResolution(width, height);
+    if (first) pluginManager.setSessionState('streaming', { width, height });
 }
 
 function initializeStreamWorker() {
     const worker = new Worker('/static/connection-worker.js');
     streamWorker = worker;
-    let hasReceivedFirstFrame = false;
+    currentVideoResolution = undefined;
 
     initAudioPipeline(worker).catch(err => {
         console.error('Failed to initialize audio:', err);
@@ -216,20 +241,7 @@ function initializeStreamWorker() {
     worker.onmessage = (event) => {
         if (event.data.type === 'statistics') return;
         if (event.data.type === 'resolution') {
-            const { width, height } = event.data;
-            currentVideoResolution = { width, height };
-            display?.frame(width, height);
-            // 通知插件，分辨率发生了变化
-            pluginManager.setVideoResolution(width, height);
-
-            // 3. 收到首帧分辨率变化：确认视频流已就绪，隐藏 loading 覆盖层
-            if (!hasReceivedFirstFrame) {
-                hasReceivedFirstFrame = true;
-                pluginManager.setSessionState('streaming', {
-                    width: event.data.width,
-                    height: event.data.height,
-                });
-            }
+            showVideoSize(event.data.width, event.data.height);
         } else if (
             event.data.type === 'error' ||
             (event.data.type === 'ws-status' && event.data.status === 'error')

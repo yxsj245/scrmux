@@ -167,8 +167,9 @@ async function startWebSocketMode(url, videoCodec, audioCodec = 'opus', shareTok
       optimizeForLatency: true
     });
   } catch (err) {
-    console.error('Failed to initialize VideoDecoder:', err, "Usually It's because you didn't turn on TLS.");
-    self.postMessage({ type: 'error', source: 'video-decoder', message: err.message + " Usually It's because you didn't turn on TLS." });
+    self.postMessage({ type: 'error', source: 'video-decoder', message: `视频解码初始化失败：${err.message}。请使用 HTTPS 或改用 WebRTC 重试。` });
+    ws.close();
+    return;
   }
 
   // 2. 初始化 Opus 音频解码器（Worker 无 AudioContext，解码出的 AudioData 零拷贝转给主线程播放）

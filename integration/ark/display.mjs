@@ -125,4 +125,61 @@ try {
             throw e;
         } finally { await page.close(); }
     }
+    // 非安全来源没有 WebCodecs。保留真实播放页和 WebRTC，只模拟板端的信令与测试图。
+    const page = await browser.newPage({ viewport: { width: 960, height: 540 } });
+    page.setDefaultTimeout(15000);
+    page.on('pageerror', e => console.error(e.message));
+    await page.route('**/*', async route => {
+        const url = new URL(route.request().url());
+        if (url.origin !== 'http://board.test') return route.abort();
+        if (url.pathname === '/screen/test') {
+            const html = await readFile('public/screen.html', 'utf8');
+            return route.fulfill({ contentType: 'text/html', body: html.replace('</head>',
+                '<script>window.__SCRMUX_STRETCH__={device_id:"test"}</script></head>') });
+        }
+        if (!url.pathname.startsWith('/static/')) return route.abort();
+        try { await route.fulfill({ path: 'public' + url.pathname }); } catch { await route.abort(); }
+    });
+    let resize;
+    await page.routeWebSocket('ws://board.test/screen/ws', ws => {
+        ws.onMessage(async raw => {
+            if (raw.startsWith('ark-size:')) { resize = raw; return; }
+            const config = JSON.parse(raw);
+            if (!config.protocol_transport) return;
+            assert.equal(config.protocol_transport, 'webrtc');
+            const sdp = await page.evaluate(async offer => {
+                const pc = window.sender = new RTCPeerConnection();
+                const canvas = document.createElement('canvas');
+                canvas.width = 960;
+                canvas.height = 540;
+                const ctx = canvas.getContext('2d');
+                ctx.fillStyle = '#23444a';
+                setInterval(() => ctx.fillRect(0, 0, 960, 540), 80);
+                pc.addTrack(canvas.captureStream(12).getVideoTracks()[0]);
+                await pc.setRemoteDescription({ type: 'offer', sdp: offer });
+                await pc.setLocalDescription(await pc.createAnswer());
+                if (pc.iceGatheringState !== 'complete') await new Promise(resolve => {
+                    pc.onicecandidate = e => { if (!e.candidate) resolve(); };
+                });
+                return pc.localDescription.sdp;
+            }, config.extra.sdp);
+            ws.send(JSON.stringify({ status: 'incomplete', session_id: 'test', sdp, capabilities: {}, permission: 7 }));
+        });
+    });
+    try {
+        await page.goto('http://board.test/screen/test?device_uuid=test&device_id=test&protocol_transport=websocket&video_codec=h264&audio_codec=opus');
+        assert(await page.evaluate(() => !isSecureContext && typeof VideoDecoder === 'undefined'));
+        await page.waitForFunction(() => document.querySelector('#ark-video')?.currentTime > 0);
+        assert.equal(await page.locator('#ark-display [role=status]').textContent(), '960 × 540');
+        assert.deepEqual(await page.locator('#input-surface').boundingBox(), await page.locator('#ark-video').boundingBox());
+        await page.screenshot({ path: `${output}/http-webrtc.png` });
+        await page.locator('#ark-display summary').click();
+        await page.locator('#ark-display input').first().press('ArrowRight');
+        await page.waitForFunction(() => document.querySelector('#screen-container').hasAttribute('data-switching'));
+        await page.waitForTimeout(100);
+        assert.equal(resize, 'ark-size:958x540');
+    } catch (e) {
+        await page.screenshot({ path: `${output}/failure-http.png` });
+        throw e;
+    } finally { await page.close(); }
 } finally { await browser.close(); }
