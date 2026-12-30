@@ -50,13 +50,14 @@ def physical(size, rotation):
     return size[::-1] if rotation % 2 else size
 
 
-def set_mode(path, size, fps=None):
+def set_mode(path, size, fps=None, *, retry=False):
     width, height = checked_size(*size)
     payload, reply = struct.pack('<II', width, height), b'1'
     if fps is not None:
         if not 1 <= fps <= 240:
             raise ValueError('安卓物理刷新率须在 1 至 240 Hz 之间')
-        payload, reply = struct.pack('<III', width | 0x80000000, height, fps), b'2'
+        flag = 0xc0000000 if retry else 0x80000000
+        payload, reply = struct.pack('<III', width | flag, height, fps), b'2'
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(3)
         sock.connect(path)
@@ -222,8 +223,9 @@ def verify_gpu(dump):
         raise RuntimeError('未确认 Mali-G610 硬件渲染，拒绝软件回退')
 
 
-def wait_mode(container, target, fps=None, *, idle=False):
-    deadline = time.monotonic() + 6
+def wait_mode(container, target, fps=None, *, idle=False, mode_socket=None):
+    start = time.monotonic()
+    deadline = start + 6
     while time.monotonic() < deadline:
         dump = subprocess.check_output(['docker', 'exec', container, 'dumpsys', 'SurfaceFlinger'], timeout=3)
         verify_gpu(dump)
@@ -235,8 +237,13 @@ def wait_mode(container, target, fps=None, *, idle=False):
         # 安卓 12 切回高刷时 activeMode 可能先变，实际调度仍停留在旧周期。
         ideal = re.search(rb'mIdealPeriod=([\d.]+)', dump)
         if (mode and fb and all(tuple(map(int, m.groups())) == target for m in (mode, fb))
-                and (fps is None or rate and abs(float(rate[1]) - fps) < 0.1
-                     and (not ideal or abs(float(ideal[1]) - 1000 / fps) < 0.1))):
+                and (fps is None or rate and abs(float(rate[1]) - fps) < 0.1)):
+            if fps and ideal and abs(float(ideal[1]) - 1000 / fps) >= 0.1:
+                if mode_socket and time.monotonic() - start >= 1.0:
+                    set_mode(mode_socket, target, fps, retry=True)
+                    mode_socket = None
+                time.sleep(0.08)
+                continue
             if idle:
                 return
             geo = display_geometry(container)
@@ -264,14 +271,20 @@ def read_resize():
     return checked_size(*struct.unpack('>II', packet))
 
 
-def stream_lock(lock_path):
+def stream_lock(lock_path, *, deadline=0):
     # 每个实例锁定自己的合成器，互不影响。
     lock = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         if not stat.S_ISREG(os.fstat(lock).st_mode):
             raise RuntimeError('实例投屏锁不是常规文件')
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return lock
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return lock
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
     except BaseException:
         os.close(lock)
         raise
@@ -279,7 +292,7 @@ def stream_lock(lock_path):
 
 def stream(container, library, bitrate, lock_path):
     try:
-        lock = stream_lock(lock_path)
+        lock = stream_lock(lock_path, deadline=time.monotonic() + 3)
     except BlockingIOError:
         raise RuntimeError('已有投屏或正在切换显示模式，请稍后重试') from None
     try:
@@ -327,7 +340,7 @@ def run_modes(container, mode_socket, native, current, requested, capture_mode, 
             target = physical(requested, current[0])
             for attempt in range(2):
                 set_mode(mode_socket, target, fps)
-                current = wait_mode(container, target, fps)
+                current = wait_mode(container, target, fps, mode_socket=mode_socket)
                 # 应用可指定与客户端相反的方向，不再反复切换物理屏追逐逻辑方向。
                 try:
                     requested = capture_mode(current)

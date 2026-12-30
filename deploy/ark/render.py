@@ -67,7 +67,7 @@ def idle(base):
                         try:
                             target = mpp.low_mode(check_display(cid))
                             mpp.set_mode(str(mode), *target)
-                            mpp.wait_mode(cid, *target, idle=True)
+                            mpp.wait_mode(cid, *target, idle=True, mode_socket=str(mode))
                             applied[name] = key
                             print(f'{name} 空闲降载：{target}，不采集、不编码、不停机')
                         finally:
@@ -104,7 +104,7 @@ def prepare(cid, ipc, cleanup):
     target = mpp.low_mode(boot, preview=True)
     cleanup.callback(restore, mode, boot)
     mpp.set_mode(mode, *target)
-    return mpp.wait_mode(cid, *target)
+    return mpp.wait_mode(cid, *target, mode_socket=mode)
 
 
 def refresh(cid):
@@ -202,11 +202,16 @@ def mosaic(base, stream):
                 with instances(base) as devices:
                     if not all(p in devices for p in ports):
                         raise ValueError('实例未运行或未通过受管核对，请刷新后重试')
+                    # 空闲巡检可能正在确认刷新周期。整组共用一个等待预算，不按实例累加。
+                    deadline = time.monotonic() + 4
+                    locks = []
                     for p in sorted(ports):
-                        lock = mpp.stream_lock(base / devices[p][0] / '.stream.lock')
+                        lock = mpp.stream_lock(base / devices[p][0] / '.stream.lock', deadline=deadline)
                         stack.callback(os.close, lock)
-                        os.utime(lock)
+                        locks.append(lock)
                     sources = [devices[p][1:] for p in ports]
+                    for lock in locks:
+                        os.utime(lock)
                 client.sendall(b'OK\n')
                 started = True
                 client.settimeout(0.5)

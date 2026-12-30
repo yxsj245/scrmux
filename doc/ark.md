@@ -33,7 +33,7 @@
 
 ## 运行依赖和配置
 
-- 先将各实例与模板的显示库升级为支持 `<III` 小端 `0x80000000 | 宽、高、Hz` 请求且回 ASCII `2` 的 `redroid-hwc`，在停机和持锁状态下原子替换挂载源，再启动容器。旧组件只回 `1`，不能用于本版本。仍要核对真实刷新率与输入视口。
+- 先将各实例与模板的显示库升级为支持 `<III` 小端 `0x80000000 | 宽、高、Hz` 请求和 `0xc0000000 | 宽` 同模式重新枚举、回 ASCII `2` 的 `redroid-hwc`，在停机和持锁状态下原子替换挂载源，再启动容器。旧组件只回 `1`，不能用于本版本。安卓 12 如果物理模式已变但调度器仍为旧周期，会在 1 秒后尝试一次重新枚举，再核对实际调度周期。
 - 一次配套升级：把 `render.py` 与 `supervisor.py`、`local_android.py`、`scrmux` 放一起，`rga.py` 与 `redroid-mpp.py` 放在管理器的 `stream/` 下。用 `/sys/class/video4linux/video*/name` 中名称恰好为 `rockchip-rga` 的设备对应的 `/dev/videoN` 替换单元的 `@RGA_DEVICE@`。不要授权整个摄像头设备组。检测路径变化后重新生成单元，执行 `systemctl daemon-reload` 再重启服务。`ARK_MOSAIC` 由监督进程设置为受限的本机 Unix 套接字，不能向外部开放。回滚要一起恢复原单元、原脚本、面板和显示库；旧版会重新启用超时停机。
 
 - `deploy/ark/scrmux-ark.service` 是模板。安装时用旧单元 `systemctl show -p IPAddressAllow --value scrmux-ark` 的非空结果替换 `@ALLOW@`，用受管存储配置 `storage.env` 的 `DATA_ROOT` 替换 `@DATA_ROOT@`；不得放宽成全网。保留 `ark.env`、`lucky-http.env`、`devices.list`、面板数据目录、证书及现有反代。撤下旧单元的覆盖目录，以免启动旧程序。

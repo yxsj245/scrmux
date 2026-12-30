@@ -51,6 +51,8 @@ class DisplayTest(unittest.TestCase):
             client.recv.return_value = b'2'
             mpp.set_mode('test', (540, 960), 5)
             client.sendall.assert_called_once_with(struct.pack('<III', 0x80000000 | 540, 960, 5))
+            mpp.set_mode('test', (540, 960), 5, retry=True)
+            client.sendall.assert_called_with(struct.pack('<III', 0xc0000000 | 540, 960, 5))
             client.recv.return_value = b'1'
             with self.assertRaises(RuntimeError):
                 mpp.set_mode('test', (540, 960), 5)
@@ -144,7 +146,9 @@ class DisplayTest(unittest.TestCase):
         ready = (0, 1080, 2320, 1080, 2320, (1080, 2320))
         with patch.object(mpp.subprocess, 'check_output', side_effect=[dump + b'\nmIdealPeriod=200.00',
                                                                       dump + b'\nmIdealPeriod=16.67']) as query:
-            mpp.wait_mode('test', (1080, 2320), 60, idle=True)
+            with patch.object(mpp.time, 'monotonic', side_effect=[0, 0, 1.2, 1.3]), patch.object(mpp, 'set_mode') as retry:
+                mpp.wait_mode('test', (1080, 2320), 60, idle=True, mode_socket='mode')
+                retry.assert_called_once_with('mode', (1080, 2320), 60, retry=True)
             self.assertEqual(query.call_count, 2)
         with patch.object(mpp.subprocess, 'check_output', return_value=dump), patch.object(mpp, 'display_geometry', return_value=ready):
             self.assertEqual(mpp.wait_mode('test', (1080, 2320), 60), ready)
@@ -171,7 +175,7 @@ class DisplayTest(unittest.TestCase):
     def test_resize_and_restore(self):
         native = (1600, 2560)
 
-        def geometry(_, size, fps=60):
+        def geometry(_, size, fps=60, mode_socket=None):
             return (1, *size[::-1], *size[::-1], size)
 
         for fail in (False, True):
