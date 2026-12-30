@@ -1,0 +1,21 @@
+services:
+  android:
+    volumes:
+      - type: bind
+        source: ${PRELOAD_DIR:?缺少系统预装目录}/${ANDROID_VERSION:?缺少安卓版本}
+        target: /redroid-preload
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PRELOAD_DIR:?缺少系统预装目录}/../preload.rc
+        target: /system/etc/init/redroid-preload.rc
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PRELOAD_DIR:?缺少系统预装目录}/../preload.sh
+        target: /system/etc/redroid-preload.sh
+        read_only: true
+        bind:
+          create_host_path: false

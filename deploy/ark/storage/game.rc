@@ -1,0 +1,8 @@
+service redroid_game /system/bin/sh /system/etc/redroid-game.sh
+    class late_start
+    disabled
+    user root
+    group root
+
+on property:sys.boot_completed=1
+    start redroid_game

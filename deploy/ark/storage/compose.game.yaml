@@ -1,0 +1,32 @@
+services:
+  android:
+    volumes:
+      - type: bind
+        source: ${GAME_BASE:?缺少公共资源目录}
+        target: /game-base
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${GAME_STATE:?缺少个人资源目录}
+        target: /game-state
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${GAME_PROFILE:?缺少公共兼容配置}
+        target: /game-profile
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PRELOAD_DIR:?缺少系统预装目录}/../game.rc
+        target: /system/etc/init/redroid-game.rc
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PRELOAD_DIR:?缺少系统预装目录}/../game.sh
+        target: /system/etc/redroid-game.sh
+        read_only: true
+        bind:
+          create_host_path: false

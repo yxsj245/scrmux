@@ -1,0 +1,114 @@
+--- manage.sh
++++ manage.sh
+@@ -5,6 +5,7 @@ BASE=$(dirname -- "$(realpath -- "$0")")
+ T=$BASE/template
+ # 此文件仅由宿主管理员维护。
+ source "$BASE/storage.env" || exit 1
++unset PRELOAD_DIR ANDROID_VERSION GAME_BASE GAME_STATE GAME_PROFILE
+ unset COMPOSE_FILE COMPOSE_PROJECT_NAME INSTANCE_NAME REDROID_IMAGE ADB_PORT ANDROID_DNS DISPLAY_WIDTH DISPLAY_HEIGHT DISPLAY_DPI DISPLAY_FPS GPU_MODE GPU_NODE MEM_LIMIT CPU_LIMIT DATA_DIR ADB_SECURE LUCKY_BIND
+ 
+ error() { printf '失败：%s\n' "$*" >&2; return 1; }
+@@ -25,11 +26,9 @@ compose_file() {
+         printf '%s/compose.yaml:%s/compose.override.yaml:%s/compose.gpu.yaml' "$d" "$d" "$d"
+     fi
+     [[ $2 != lucky ]] || printf ':%s/compose.lucky.yaml' "$d"
+-    if [[ -f $BASE/$3/compose.astc.yaml && ! -L $BASE/$3/compose.astc.yaml ]]; then
+-        printf ':%s/compose.astc.yaml' "$BASE/$3"
+-    fi
+-    if [[ -f $BASE/$3/compose.cache.yaml && ! -L $BASE/$3/compose.cache.yaml ]]; then
+-        printf ':%s/compose.cache.yaml' "$BASE/$3"
++    printf ':%s/compose.preload.yaml' "$T"
++    if [[ -n $(setting "$3" GAME_BASE) ]]; then
++        printf ':%s/compose.game.yaml' "$T"
+     fi
+ }
+ template_ok() {
+@@ -206,7 +205,8 @@ write_access() {
+     template_dir "$version" >/dev/null || { error '安卓版本无效，未修改配置。'; return 1; }
+     tmp=$(mktemp "$BASE/$n/.env.XXXXXXXX") || return 1
+     {
+-        awk '$0 !~ /^(COMPOSE_FILE|ADB_PORT|COMPOSE_PROJECT_NAME|INSTANCE_NAME|ANDROID_VERSION|DATA_DIR|ACCESS_POLICY|ADB_SECURE|LUCKY_BIND|CPU_LIMIT|MEM_LIMIT)=/' "$BASE/$n/.env"
++        awk '$0 !~ /^(PRELOAD_DIR|COMPOSE_FILE|ADB_PORT|COMPOSE_PROJECT_NAME|INSTANCE_NAME|ANDROID_VERSION|DATA_DIR|ACCESS_POLICY|ADB_SECURE|LUCKY_BIND|CPU_LIMIT|MEM_LIMIT)=/' "$BASE/$n/.env"
++        printf 'PRELOAD_DIR=%s/preload\n' "$T"
+         printf '\nCOMPOSE_PROJECT_NAME=%s\nINSTANCE_NAME=%s\nANDROID_VERSION=%s\nADB_PORT=%s\nDATA_DIR=%s/%s/data\nACCESS_POLICY=%s\n' "${n,,}" "$n" "$version" "$port" "$DATA_ROOT" "$n" "$POLICY"
+         printf 'CPU_LIMIT=%s\nMEM_LIMIT=%s\n' "$CPU_VAL" "$MEM_VAL"
+         printf 'COMPOSE_FILE=%s\n' "$(compose_file "$version" "$POLICY" "$n")"
+@@ -393,8 +393,8 @@ erase_data() {
+ }
+ reset_instance() {
+     local n=$1 version
+-    if [[ -f $BASE/$n/compose.cache.yaml ]]; then
+-        error '分盘实例重置会改变应用用户和缓存权限，请先按说明解除缓存挂载再重试。'
++    if [[ -n $(setting "$n" GAME_BASE) ]]; then
++        error '重置会改变游戏用户，请先在文件共享菜单中解除挂载再重试。'
+         return 1
+     fi
+     version=$(setting "$n" ANDROID_VERSION)
+@@ -427,12 +427,13 @@ if ((EUID != 0)); then error '请用 sudo 或宿主机管理员账号运行。';
+ if [[ ${1:-} == stream && $# == 3 ]]; then stream_instance "$2" "$3"; exit $?; fi
+ if (($#)); then printf '用法：%s [status | stream 端口 码率]\n' "$0" >&2; exit 2; fi
+ while true; do
+-    printf '\nreDroid 管理\n1. 查看全部实例\n2. 创建\n3. 启动\n4. 停止\n5. 编辑资源和访问策略\n6. 重置（彻底重装）\n7. 删除\n0. 退出\n'
++    printf '\nreDroid 管理\n1. 查看全部实例\n2. 创建\n3. 启动\n4. 停止\n5. 编辑资源和访问策略\n6. 重置（彻底重装）\n7. 删除\n8. 文件共享和发布\n0. 退出\n'
+     read -r -p '请选择：' action || exit 0
+     case $action in
+         0) exit 0;;
+         1) status;;
+         2) run_locked create_instance;;
++        8) ( source "$T/storage.sh" && storage_menu );;
+         3|4|5|6|7)
+             choose_instance || continue
+             case $action in
+--- template/init.sh
++++ template/init.sh
+@@ -26,16 +26,8 @@ if ! guest cmd activity get-config | awk '/^config: zh-rCN-/ {ok=1} END{exit !ok
+     ready
+ fi
+ guest cmd activity get-config | awk '/^config: zh-rCN-/ {ok=1} END{exit !ok}'
+-if ! guest pm path com.termux | awk '/^package:/ {ok=1} END{exit !ok}'; then
+-    printf '正在获取并校验官方仓库中的 Termux…\n'
+-    apk=$(bash "$base/fetch-termux.sh")
+-    docker cp "$apk" "$name:/data/local/tmp/redroid-termux.apk"
+-    if ! guest pm install --user 0 /data/local/tmp/redroid-termux.apk; then
+-        guest rm -f /data/local/tmp/redroid-termux.apk
+-        exit 1
+-    fi
+-    guest rm -f /data/local/tmp/redroid-termux.apk
+-fi
++[[ $(guest getprop sys.redroid.preload) == ready && $(guest pm path com.termux) == package:/system/app/Redroid-Termux/Termux.apk ]] ||
++    { printf '系统预装目录未生效，请检查 eMMC 预装池后重试，不向个人目录安装副本。\n' >&2; exit 1; }
+ prefix=/data/data/com.termux/files/usr
+ home=/data/data/com.termux/files/home
+ if ! guest test -x "$prefix/bin/apt-get"; then
+--- template/verify.sh
++++ template/verify.sh
+@@ -10,26 +10,10 @@ data=$(get DATA_DIR)
+ [[ $name == "$(get INSTANCE_NAME)" && $name == *-Android"$version" && $version =~ ^(12|16)$ ]]
+ [[ $(docker compose ps -q android) == "$(docker inspect -f '{{.Id}}' "$name")" ]]
+ expected="/data=$data"
+-if [[ -f compose.cache.yaml ]]; then
+-    cache=$(get DOWNLOAD_CACHE)
+-    target=$(get DOWNLOAD_TARGET)
+-    [[ $cache == "$PWD/HGDownload" && $target == /data/media/0/Android/data/*/files/HGGameUpdate/HGDownload ]]
+-    expected="/ark-download-cache=$cache"$'\n'"$expected"
+-    visible=/storage/emulated/0/${target#/data/media/0/}
+-    if [[ -n $(get GAME_STATE) ]]; then
+-        expected+=$'\n'"/game-state=$(get GAME_STATE)"
+-        bundles=${visible%/HGGameUpdate/HGDownload}/Bundles
+-        for i in {1..45}; do
+-            if docker exec "$name" test -d "$bundles/audio"; then break; fi
+-            sleep 1
+-        done
+-        docker exec "$name" mount | grep -F " on $bundles type overlay " >/dev/null
+-        [[ $(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/game-base"}}{{.Source}} {{.RW}}{{end}}{{end}}' "$name") == "$(get GAME_BASE) false" ]]
+-    fi
+-    [[ $(docker exec "$name" stat -c '%d:%i' "$visible") == "$(stat -c '%d:%i' "$cache")" ]]
+-    [[ $(docker exec "$name" stat -c '%d:%i' "$target") == "$(stat -c '%d:%i' "$cache")" ]]
+-    [[ $(stat -c %d "$cache") != "$(stat -c %d "$data")" ]]
++if [[ -n $(get GAME_STATE) ]]; then
++    expected+=$'\n'"/game-state=$(get GAME_STATE)"
+ fi
++bash "$PWD/../template/check-storage.sh" "$PWD"
+ [[ $(docker inspect -f '{{range .Mounts}}{{if .RW}}{{println .Destination .Source}}{{end}}{{end}}' "$name" | awk 'NF {print $1 "=" $2}' | LC_ALL=C sort) == "$expected" ]]
+ [[ -f ${data%/data}/.initialized && $(get ACCESS_POLICY) == local ]]
+ [[ $(docker port "$name" 5555/tcp) == "127.0.0.1:$(get ADB_PORT)" ]]
