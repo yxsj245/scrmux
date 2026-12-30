@@ -1,5 +1,6 @@
 import contextlib
 import copy
+import errno
 import hashlib
 import importlib.util
 import io
@@ -9,6 +10,7 @@ from pathlib import Path
 import stat
 import tempfile
 import unittest
+from unittest import mock
 
 
 spec = importlib.util.spec_from_file_location("snapshot", Path(__file__).with_name("snapshot.py"))
@@ -261,6 +263,409 @@ class SnapshotTest(unittest.TestCase):
 
     def read_entries(self, root, filename):
         return json.loads((root / filename).read_text(encoding="utf-8"))["abInfos"]
+
+
+class IncrementalTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def entry(self, name, data):
+        return {
+            "name": name,
+            "md5": hashlib.md5(data).hexdigest(),
+            "hash": hashlib.md5(b"hash:" + data).hexdigest(),
+            "abSize": len(data),
+        }
+
+    def write_manifests(self, root, persistent, hot):
+        hot_doc = {
+            "manifestName": "hot_update_list",
+            "manifestVersion": 1,
+            "versionId": "test-version",
+            "packInfos": [],
+            "abInfos": hot,
+        }
+        persistent_doc = {
+            "manifestName": "persistent_res_list",
+            "manifestVersion": 1,
+            "abInfos": persistent,
+        }
+        for filename, document in ((HOT, hot_doc), (PERSISTENT, persistent_doc)):
+            (root / filename).write_bytes(
+                json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            )
+
+    def write_file(self, root, name, data):
+        path = root.joinpath(*name.split("/"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def manifest_entries(self, files, anon_short):
+        entries = []
+        for name, data in files.items():
+            entry = self.entry(name, data)
+            if name in anon_short:
+                entry["md5"] = entry["md5"][:4]
+            entries.append(entry)
+        return entries
+
+    def make_layers(self, label, lower_files, new_files, upper_names=(), anon_short=(), upper_manifests=True):
+        base = self.base / label
+        lower, upper, view, stage = (base / part for part in ("lower", "upper", "view", "stage"))
+        for root in (lower, upper, view, stage):
+            root.mkdir(parents=True)
+        for name, data in lower_files.items():
+            self.write_file(lower, name, data)
+        for name, data in new_files.items():
+            self.write_file(view, name, data)
+        for name in upper_names:
+            self.write_file(upper, name, new_files[name])
+        lower_entries = self.manifest_entries(lower_files, anon_short)
+        new_entries = self.manifest_entries(new_files, anon_short)
+        self.write_manifests(lower, lower_entries, copy.deepcopy(lower_entries))
+        self.write_manifests(view, new_entries, copy.deepcopy(new_entries))
+        if upper_manifests:
+            self.write_manifests(upper, new_entries, copy.deepcopy(new_entries))
+        return base, lower, upper, view, stage / "Bundles"
+
+    def run_incremental(self, lower, upper, view, target):
+        return snapshot.incremental(view, lower, upper, target, os.stat(upper).st_uid)
+
+    def identity(self, path):
+        st = os.stat(path)
+        return (st.st_dev, st.st_ino)
+
+    def assert_incremental_fails(self, lower, upper, view, target, fragment):
+        with self.assertRaises(snapshot.SnapshotError) as caught:
+            self.run_incremental(lower, upper, view, target)
+        self.assertIn(fragment, str(caught.exception))
+        self.assertFalse(os.path.lexists(target))
+        self.assertEqual(list(target.parent.iterdir()), [])
+
+    def test_changed_and_new_resources_are_hardlinked_from_upper(self):
+        lower_files = {
+            "base/keep.idx": b"keep-index",
+            "base/old.ab": b"old-aaa",
+            "base/plain.bin": b"plain",
+            ANON_NAME: b"anon-old",
+        }
+        new_files = {
+            "base/keep.idx": b"keep-index",
+            "base/old.ab": b"new-bbb",
+            "base/plain.bin": b"plain",
+            ANON_NAME: b"anon-new",
+            "base/added.usm": b"added",
+        }
+        _, lower, upper, view, target = self.make_layers(
+            "change", lower_files, new_files, ("base/old.ab", ANON_NAME, "base/added.usm"), {ANON_NAME}
+        )
+        self.write_file(upper, "account.txt", b"private")
+        self.write_file(upper, "base/unlisted.ab", b"unlisted")
+        lower_modes = {
+            name: stat.S_IMODE(os.stat(lower.joinpath(*name.split("/"))).st_mode) for name in lower_files
+        }
+        lower_links = {
+            name: os.stat(lower.joinpath(*name.split("/"))).st_nlink for name in lower_files
+        }
+        hot_size = (view / HOT).stat().st_size
+        persistent_size = (view / PERSISTENT).stat().st_size
+        result = self.run_incremental(lower, upper, view, target)
+        reused = len(lower_files["base/keep.idx"]) + len(lower_files["base/plain.bin"])
+        promoted = (
+            len(new_files["base/old.ab"])
+            + len(new_files[ANON_NAME])
+            + len(new_files["base/added.usm"])
+            + hot_size
+            + persistent_size
+        )
+        self.assertEqual(
+            result,
+            {
+                "reused": reused,
+                "promoted": promoted,
+                "unchanged": False,
+                "cleanup": [HOT, PERSISTENT, "base/old.ab", ANON_NAME, "base/added.usm"],
+                "linked": [HOT, PERSISTENT, "base/old.ab", ANON_NAME, "base/added.usm"],
+            },
+        )
+        self.assertEqual(
+            sorted(p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file() or p.is_symlink()),
+            sorted([HOT, PERSISTENT, *new_files]),
+        )
+        for name, data in new_files.items():
+            self.assertEqual(target.joinpath(*name.split("/")).read_bytes(), data)
+        for name in ("base/keep.idx", "base/plain.bin"):
+            self.assertEqual(
+                self.identity(target.joinpath(*name.split("/"))),
+                self.identity(lower.joinpath(*name.split("/"))),
+            )
+            self.assertEqual(
+                os.stat(lower.joinpath(*name.split("/"))).st_nlink, lower_links[name] + 1
+            )
+        for name in ("base/old.ab", ANON_NAME, "base/added.usm"):
+            self.assertEqual(
+                self.identity(target.joinpath(*name.split("/"))),
+                self.identity(upper.joinpath(*name.split("/"))),
+            )
+            self.assertEqual(os.stat(upper.joinpath(*name.split("/"))).st_nlink, 2)
+        for manifest in (HOT, PERSISTENT):
+            self.assertEqual(self.identity(target / manifest), self.identity(upper / manifest))
+            self.assertEqual(os.stat(upper / manifest).st_nlink, 2)
+        for name, mode in lower_modes.items():
+            self.assertEqual(
+                stat.S_IMODE(os.stat(lower.joinpath(*name.split("/"))).st_mode), mode
+            )
+        for name in ("account.txt", "base/unlisted.ab"):
+            path = upper.joinpath(*name.split("/"))
+            self.assertEqual(path.stat().st_nlink, 1)
+            self.assertNotIn(name, result["cleanup"])
+            self.assertFalse(os.path.lexists(target.joinpath(*name.split("/"))))
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(os.stat(target / "base").st_mode), 0o755)
+
+    def test_identical_upper_copies_are_cleanup_only_and_unchanged_skips_target(self):
+        files = {"base/keep.idx": b"keep", "base/plain.bin": b"plain", ANON_NAME: b"anon"}
+        _, lower, upper, view, target = self.make_layers(
+            "same", files, files, ("base/keep.idx", ANON_NAME)
+        )
+        links_before = {
+            name: os.stat(upper.joinpath(*name.split("/"))).st_nlink
+            for name in (HOT, PERSISTENT, "base/keep.idx", ANON_NAME)
+        }
+        result = self.run_incremental(lower, upper, view, target)
+        self.assertEqual(
+            result,
+            {
+                "reused": 0,
+                "promoted": 0,
+                "unchanged": True,
+                "cleanup": [HOT, PERSISTENT, "base/keep.idx", ANON_NAME],
+                "linked": [],
+            },
+        )
+        self.assertFalse(os.path.lexists(target))
+        self.assertEqual(list(target.parent.iterdir()), [])
+        for name, links in links_before.items():
+            self.assertEqual(os.stat(upper.joinpath(*name.split("/"))).st_nlink, links)
+
+    def test_identical_upper_copy_reuses_lower_while_real_change_publishes(self):
+        lower_files = {"base/keep.idx": b"keep", "base/old.ab": b"old-aaa"}
+        new_files = {"base/keep.idx": b"keep", "base/old.ab": b"new-bbb"}
+        _, lower, upper, view, target = self.make_layers(
+            "mixed", lower_files, new_files, ("base/keep.idx", "base/old.ab")
+        )
+        result = self.run_incremental(lower, upper, view, target)
+        self.assertFalse(result["unchanged"])
+        self.assertEqual(result["cleanup"], [HOT, PERSISTENT, "base/keep.idx", "base/old.ab"])
+        self.assertEqual(result["linked"], [HOT, PERSISTENT, "base/old.ab"])
+        self.assertEqual(result["reused"], len(b"keep"))
+        self.assertEqual(
+            result["promoted"],
+            len(b"new-bbb") + (view / HOT).stat().st_size + (view / PERSISTENT).stat().st_size,
+        )
+        self.assertEqual(self.identity(target / "base/keep.idx"), self.identity(lower / "base/keep.idx"))
+        self.assertEqual(os.stat(upper / "base/keep.idx").st_nlink, 1)
+        self.assertEqual(self.identity(target / "base/old.ab"), self.identity(upper / "base/old.ab"))
+
+    def test_no_changes_with_empty_upper_creates_no_target(self):
+        files = {"base/keep.idx": b"keep"}
+        _, lower, upper, view, target = self.make_layers(
+            "none", files, files, (), upper_manifests=False
+        )
+        self.write_file(upper, "account.txt", b"private")
+        result = self.run_incremental(lower, upper, view, target)
+        self.assertEqual(
+            result,
+            {"reused": 0, "promoted": 0, "unchanged": True, "cleanup": [], "linked": []},
+        )
+        self.assertFalse(os.path.lexists(target))
+        self.assertEqual(list(target.parent.iterdir()), [])
+        self.assertEqual(os.stat(lower / "base/keep.idx").st_nlink, 1)
+
+    def test_rejects_bad_sizes_md5_and_inconsistent_sources(self):
+        lower_files = {"base/keep.idx": b"keep", "base/old.ab": b"old-aaa"}
+        new_files = {"base/keep.idx": b"keep", "base/old.ab": b"new-bbb"}
+        _, lower, upper, view, target = self.make_layers("bad-upper", lower_files, new_files, ("base/old.ab",))
+        (upper / "base/old.ab").write_bytes(b"BAD-BBB")
+        self.assert_incremental_fails(lower, upper, view, target, "实际 MD5 与清单不一致")
+        _, lower, upper, view, target = self.make_layers("bad-size", lower_files, new_files, ("base/old.ab",))
+        (upper / "base/old.ab").write_bytes(b"new-bbb-extra")
+        self.assert_incremental_fails(lower, upper, view, target, "大小与清单不一致")
+        _, lower, upper, view, target = self.make_layers(
+            "bad-manifest", lower_files, new_files, ("base/old.ab",)
+        )
+        (upper / HOT).write_bytes((upper / HOT).read_bytes() + b" ")
+        self.assert_incremental_fails(lower, upper, view, target, "与合并视图不一致")
+        _, lower, upper, view, target = self.make_layers(
+            "hidden", lower_files, lower_files, (), upper_manifests=False
+        )
+        (view / "base/keep.idx").unlink()
+        self.assert_incremental_fails(lower, upper, view, target, "文件不存在")
+        _, lower, upper, view, target = self.make_layers(
+            "bad-lower", lower_files, lower_files, (), upper_manifests=False
+        )
+        (lower / "base/keep.idx").write_bytes(b"KEEP")
+        self.assert_incremental_fails(lower, upper, view, target, "实际 MD5 与清单不一致")
+        _, lower, upper, view, target = self.make_layers("missing-upper", lower_files, new_files, ())
+        self.assert_incremental_fails(lower, upper, view, target, "实际 MD5 与清单不一致")
+        _, lower, upper, view, target = self.make_layers(
+            "missing-upper-manifest", lower_files, new_files, (), upper_manifests=False
+        )
+        self.assert_incremental_fails(lower, upper, view, target, "upper 中没有该文件")
+
+    def test_upper_requires_plain_single_link_without_overlay_metadata(self):
+        lower_files = {"base/old.ab": b"old-aaa"}
+        new_files = {"base/old.ab": b"new-bbb"}
+        _, lower, upper, view, target = self.make_layers("links", lower_files, new_files, ("base/old.ab",))
+        os.link(upper / "base/old.ab", upper / "base/extra-link.ab")
+        self.assert_incremental_fails(lower, upper, view, target, "硬链接")
+        _, lower, upper, view, target = self.make_layers(
+            "manifest-links", lower_files, new_files, ("base/old.ab",)
+        )
+        os.link(upper / HOT, upper / "hot-copy.json")
+        self.assert_incremental_fails(lower, upper, view, target, "硬链接")
+        _, lower, upper, view, target = self.make_layers("dir", lower_files, new_files, ("base/old.ab",))
+        (upper / "base/old.ab").unlink()
+        (upper / "base/old.ab").mkdir()
+        self.assert_incremental_fails(lower, upper, view, target, "不是普通文件")
+        _, lower, upper, view, target = self.make_layers("symlink", lower_files, new_files, ("base/old.ab",))
+        (upper / "base/old.ab").unlink()
+        try:
+            os.symlink(view / "base/old.ab", upper / "base/old.ab")
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            self.assert_incremental_fails(lower, upper, view, target, "符号链接")
+        if hasattr(os, "setxattr") and os.name == "posix":
+            _, lower, upper, view, target = self.make_layers(
+                "xattr", lower_files, new_files, ("base/old.ab",)
+            )
+            try:
+                os.setxattr(upper / "base/old.ab", "user.overlay.metacopy", b"y")
+            except OSError:
+                pass
+            else:
+                self.assert_incremental_fails(lower, upper, view, target, "OverlayFS 特殊元数据")
+
+    @unittest.skipUnless(
+        hasattr(os, "mknod") and hasattr(os, "geteuid") and os.geteuid() == 0, "需要 root 与 mknod"
+    )
+    def test_whiteout_for_listed_resource_is_rejected(self):
+        lower_files = {"base/old.ab": b"old-aaa"}
+        new_files = {"base/old.ab": b"new-bbb"}
+        _, lower, upper, view, target = self.make_layers(
+            "whiteout", lower_files, new_files, ("base/old.ab",)
+        )
+        (upper / "base/old.ab").unlink()
+        os.mknod(upper / "base/old.ab", stat.S_IFCHR | 0o600, os.makedev(0, 0))
+        self.assert_incremental_fails(lower, upper, view, target, "不是普通文件")
+
+    def test_link_failure_never_copies_and_cleans_partial_target(self):
+        lower_files = {"base/keep.idx": b"keep", "base/old.ab": b"old-aaa"}
+        new_files = {"base/keep.idx": b"keep", "base/old.ab": b"new-bbb"}
+        for fail_at in (1, 2):
+            with self.subTest(fail_at=fail_at):
+                _, lower, upper, view, target = self.make_layers(
+                    f"link-{fail_at}", lower_files, new_files, ("base/old.ab",)
+                )
+                real_link = os.link
+                calls = {"count": 0}
+
+                def flaky(src, dst, **kwargs):
+                    calls["count"] += 1
+                    if calls["count"] == fail_at:
+                        raise OSError(errno.EXDEV, "cross-device")
+                    return real_link(src, dst, **kwargs)
+
+                with mock.patch.object(snapshot.os, "link", side_effect=flaky):
+                    with self.assertRaises(snapshot.SnapshotError) as caught:
+                        self.run_incremental(lower, upper, view, target)
+                self.assertIn("禁用复制降级", str(caught.exception))
+                self.assertFalse(os.path.lexists(target))
+                self.assertEqual(list(target.parent.iterdir()), [])
+                self.assertEqual(os.stat(lower / "base/keep.idx").st_nlink, 1)
+                self.assertEqual(os.stat(upper / "base/old.ab").st_nlink, 1)
+                self.assertEqual(os.stat(upper / HOT).st_nlink, 1)
+
+    def test_target_must_be_new_and_separate(self):
+        files = {"base/keep.idx": b"keep"}
+        _, lower, upper, view, target = self.make_layers(
+            "guard", files, files, (), upper_manifests=False
+        )
+        target.mkdir()
+        (target / "keep.txt").write_text("keep", encoding="utf-8")
+        with self.assertRaises(snapshot.SnapshotError) as caught:
+            self.run_incremental(lower, upper, view, target)
+        self.assertIn("拒绝覆盖", str(caught.exception))
+        self.assertEqual((target / "keep.txt").read_text(encoding="utf-8"), "keep")
+        (target / "keep.txt").unlink()
+        target.rmdir()
+        nested = lower / "nested"
+        nested.mkdir()
+        with self.assertRaises(snapshot.SnapshotError) as caught:
+            self.run_incremental(lower, upper, view, nested / "Bundles")
+        self.assertIn("不能互相包含", str(caught.exception))
+        self.assertFalse(os.path.lexists(nested / "Bundles"))
+        with self.assertRaises(snapshot.SnapshotError) as caught:
+            snapshot.incremental(view, lower, lower, target, os.stat(upper).st_uid)
+        self.assertIn("不能相同或互相包含", str(caught.exception))
+        with self.assertRaises(snapshot.SnapshotError) as caught:
+            self.run_incremental(lower, upper, view, self.base / "missing" / "Bundles")
+        self.assertIn("目标父目录", str(caught.exception))
+
+    def test_rejects_invalid_uid_and_unsafe_names(self):
+        files = {"base/keep.idx": b"keep"}
+        _, lower, upper, view, target = self.make_layers(
+            "uid", files, files, (), upper_manifests=False
+        )
+        for bad in ("10071", True, -1, None, 1.5, 1 << 32):
+            with self.subTest(uid=bad):
+                with self.assertRaises(snapshot.SnapshotError) as caught:
+                    snapshot.incremental(view, lower, upper, target, bad)
+                self.assertIn("uid", str(caught.exception))
+                self.assertFalse(os.path.lexists(target))
+        _, lower, upper, view, target = self.make_layers(
+            "unsafe", files, files, (), upper_manifests=False
+        )
+        for filename in (HOT, PERSISTENT):
+            path = view / filename
+            document = json.loads(path.read_text(encoding="utf-8"))
+            document["abInfos"].append(self.entry("../escape.ab", b"x"))
+            path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+        self.assert_incremental_fails(lower, upper, view, target, "相对路径")
+
+    def test_short_anon_digest_never_stands_in_for_content(self):
+        lower_files = {ANON_NAME: b"anon-old", "base/keep.idx": b"keep"}
+        new_files = {ANON_NAME: b"anon-new", "base/keep.idx": b"keep"}
+        _, lower, upper, view, target = self.make_layers(
+            "anon-short", lower_files, new_files, (ANON_NAME,), {ANON_NAME}
+        )
+        result = self.run_incremental(lower, upper, view, target)
+        self.assertFalse(result["unchanged"])
+        self.assertEqual(result["linked"], [HOT, PERSISTENT, ANON_NAME])
+        self.assertEqual(self.identity(target / ANON_NAME), self.identity(upper / ANON_NAME))
+        _, lower, upper, view, target = self.make_layers(
+            "anon-same", {ANON_NAME: b"anon-old"}, {ANON_NAME: b"anon-old"}, (), {ANON_NAME}
+        )
+        result = self.run_incremental(lower, upper, view, target)
+        self.assertTrue(result["unchanged"])
+        self.assertEqual(result["cleanup"], [HOT, PERSISTENT])
+        self.assertFalse(os.path.lexists(target))
+        _, lower, upper, view, target = self.make_layers(
+            "short-normal", {"base/keep.idx": b"keep"}, {"base/keep.idx": b"keep"}, (), upper_manifests=False
+        )
+        for filename in (HOT, PERSISTENT):
+            path = view / filename
+            document = json.loads(path.read_text(encoding="utf-8"))
+            for item in document["abInfos"]:
+                item["md5"] = item["md5"][:4]
+            path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+        self.assert_incremental_fails(lower, upper, view, target, "MD5 格式无效")
 
 
 if __name__ == "__main__":

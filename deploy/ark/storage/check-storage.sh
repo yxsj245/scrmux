@@ -42,3 +42,18 @@ dir=/storage/emulated/0/Android/data/$pkg/files/Bundles
 guest mount | awk -v d="$dir" '$3==d && $5=="overlay" && /lowerdir=\/game-base,upperdir=\/game-state\/upper,workdir=\/game-state\/work/ {ok=1} END{exit !ok}'
 guest /system/xbin/su "$uid,$uid,9997,1015" /system/bin/sh -c "cd '$dir' && dd if=hot_update_list.json of=/dev/null bs=16 count=1 && test -w ."
 printf '游戏 UID %s 可读取资源，个人写层：%s，资源版本：%s\n' "$uid" "$state" "${base%/Bundles}"
+cache=$(get GAME_DOWNLOAD)
+if [[ -n $cache ]]; then
+    [[ $name == "xiaozhu-Android$version" && $cache == "$PWD/HGDownload" && $(realpath -e "$cache") == "$cache" ]]
+    [[ $(stat -c %d "$cache") == "$(stat -c %d /)" && $(stat -c %u "$cache") == "$uid" ]]
+    bind_is /game-download "$cache" true
+    target=${dir%/Bundles}/HGGameUpdate/HGDownload
+    [[ $(guest stat -c '%d:%i' "$target") == "$(stat -c '%d:%i' "$cache")" ]]
+    guest /system/xbin/su "$uid,$uid,9997,1015" /system/bin/sh -c "test -w '$target'"
+    printf '更新机临时下载目录在 eMMC，游戏用户可写。\n'
+else
+    [[ -z $(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/game-download"}}{{.Source}}{{end}}{{end}}' "$name") ]]
+fi
+if [[ -f $DATA_ROOT/game-resources/$pkg/packages/$version/base.apk ]]; then
+    "$PWD/../stream/venv/bin/python" -B "$PWD/../template/game_pool.py" check "${PWD%/*}" "$DATA_ROOT" "$name"
+fi

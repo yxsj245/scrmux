@@ -1,0 +1,8 @@
+services:
+  android:
+    volumes:
+      - type: bind
+        source: ${GAME_DOWNLOAD:?缺少更新机下载临时区}
+        target: /game-download
+        bind:
+          create_host_path: false

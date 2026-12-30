@@ -6,15 +6,34 @@ root=/mnt/user/0/emulated/0/Android/data
 rel=$pkg/files/Bundles
 target=$root/$rel
 visible=/storage/emulated/0/Android/data/$rel
+cache=$root/$pkg/files/HGGameUpdate/HGDownload
 prop=debug.mesa.extension.override
 compat=-GL_KHR_texture_compression_astc_ldr
 mounted() { awk -v path="$1" '$2==path && $3=="overlay" && $4~/lowerdir=\/game-base,/ {ok=1} END{exit !ok}' /proc/mounts; }
 identity() { stat -c '%d:%i' "$1" 2>/dev/null || :; }
+mount_download() {
+    [ -d /game-download ] || return 0
+    [ "$(stat -c %u /game-download)" = "$uid" ] || return 1
+    for dir in "${cache%/*}" "$cache"; do
+        if [ ! -e "$dir" ]; then
+            mkdir -m 2770 "$dir" && chown "$uid:1078" "$dir" && chmod 2770 "$dir" || return 1
+        fi
+        [ -d "$dir" ] && [ "$(realpath "$dir")" = "$dir" ] && [ "$(stat -c %u "$dir")" = "$uid" ] || return 1
+    done
+    if [ "$(identity "$cache")" != "$(identity /game-download)" ]; then
+        [ -z "$(ls -A "$cache")" ] || return 1
+        mount --bind /game-download "$cache" || return 1
+    fi
+    [ "$(identity "${visible%/Bundles}/HGGameUpdate/HGDownload")" = "$(identity /game-download)" ] || return 1
+}
 sync_game() {
     uid=$(awk -v p="$pkg" '$1==p {print $2; exit}' /data/system/packages.list)
     if [ -z "$uid" ]; then
         if [ "$(getprop sys.redroid.game)" = ready ]; then
             if [ "$(getprop "$prop")" = "$compat" ]; then setprop "$prop" ''; fi
+            if [ -d /game-download ] && [ "$(identity "$cache")" = "$(identity /game-download)" ]; then
+                umount "$cache" || return 1
+            fi
             if mounted "$target"; then umount "$target" || return 1; fi
         fi
         setprop sys.redroid.game absent
@@ -36,6 +55,7 @@ sync_game() {
         mount -t overlay -o lowerdir=/game-base,upperdir=/game-state/upper,workdir=/game-state/work,nosuid,nodev overlay "$target" || return 1
     fi
     mounted "$visible" && [ -d "$visible/audio" ] || return 1
+    mount_download || return 1
     /system/xbin/su "$uid,$uid,9997,1015" /system/bin/sh -c "test -r '$visible/hot_update_list.json' && test -w '$visible'" || return 1
     case $(getprop "$prop") in
         '') setprop "$prop" "$compat";;

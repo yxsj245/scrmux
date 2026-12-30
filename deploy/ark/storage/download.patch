@@ -1,0 +1,34 @@
+--- manage.sh
++++ manage.sh
+@@ -5,7 +5,7 @@
+ T=$BASE/template
+ # 此文件仅由宿主管理员维护。
+ source "$BASE/storage.env" || exit 1
+-unset PRELOAD_DIR ANDROID_VERSION GAME_BASE GAME_STATE GAME_PROFILE
++unset PRELOAD_DIR ANDROID_VERSION GAME_BASE GAME_STATE GAME_PROFILE GAME_DOWNLOAD
+ unset COMPOSE_FILE COMPOSE_PROJECT_NAME INSTANCE_NAME REDROID_IMAGE ADB_PORT ANDROID_DNS DISPLAY_WIDTH DISPLAY_HEIGHT DISPLAY_DPI DISPLAY_FPS GPU_MODE GPU_NODE MEM_LIMIT CPU_LIMIT DATA_DIR ADB_SECURE LUCKY_BIND
+ 
+ error() { printf '失败：%s\n' "$*" >&2; return 1; }
+@@ -28,6 +28,9 @@
+     printf ':%s/compose.preload.yaml' "$T"
+     if [[ -n $(setting "$3" GAME_BASE) ]]; then
+         printf ':%s/compose.game.yaml' "$T"
++        if [[ $3 == "xiaozhu-Android$1" && $(setting "$3" GAME_DOWNLOAD) == "$BASE/$3/HGDownload" ]]; then
++            printf ':%s/compose.download.yaml' "$T"
++        fi
+     fi
+ }
+ template_ok() {
+--- template/verify.sh
++++ template/verify.sh
+@@ -10,6 +10,10 @@
+ [[ $name == "$(get INSTANCE_NAME)" && $name == *-Android"$version" && $version =~ ^(12|16)$ ]]
+ [[ $(docker compose ps -q android) == "$(docker inspect -f '{{.Id}}' "$name")" ]]
+ expected="/data=$data"
++if [[ -n $(get GAME_DOWNLOAD) ]]; then
++    [[ $name == "xiaozhu-Android$version" && $(get GAME_DOWNLOAD) == "$PWD/HGDownload" ]]
++    expected+=$'\n'"/game-download=$(get GAME_DOWNLOAD)"
++fi
+ if [[ -n $(get GAME_STATE) ]]; then
+     expected+=$'\n'"/game-state=$(get GAME_STATE)"
+ fi
