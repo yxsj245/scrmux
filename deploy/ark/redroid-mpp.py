@@ -194,8 +194,10 @@ def wait_mode(container, target):
     while time.monotonic() < deadline:
         dump = subprocess.check_output(['docker', 'exec', container, 'dumpsys', 'SurfaceFlinger'], timeout=3)
         verify_gpu(dump)
-        mode = re.search(rb'activeMode=\{[^}]*width=(\d+), height=(\d+)', dump)
-        fb = re.search(rb'framebufferSpace=ProjectionSpace\(bounds = Rect\(0, 0, (\d+), (\d+)\)', dump)
+        # Android 16 将宽高改为 resolution，ProjectionSpace 也改用了花括号。
+        mode = (re.search(rb'activeMode=\{[^}]*width=(\d+), height=(\d+)', dump) or
+                re.search(rb'activeMode=\{[^}]*resolution=(\d+)x(\d+),', dump))
+        fb = re.search(rb'framebufferSpace=ProjectionSpace[({]bounds *= *Rect\(0, 0, (\d+), (\d+)\)', dump)
         if mode and fb and all(tuple(map(int, m.groups())) == target for m in (mode, fb)):
             geo = display_geometry(container)
             if geo[1:3] == geo[3:5] == physical(target, geo[0]) and geo[5] == target:

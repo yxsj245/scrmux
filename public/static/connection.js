@@ -298,7 +298,7 @@ function handleNexusHandshake(event) {
                 switch (permission) {
                     case 7:
                         console.log("Permission level: full");
-                        ShowToast("You have full permission", 3000);
+                        if (!display) ShowToast("You have full permission", 3000);
                         break;
                     case 6:
                         console.log("Permission level: view and input");

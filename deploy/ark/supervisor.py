@@ -15,6 +15,8 @@ import signal
 import socket
 import sys
 
+from local_android import LocalAndroid
+
 ROOT = Path('/opt/scrmux')
 RUNTIME = Path('/run/scrmux-ark')
 SOCKET = RUNTIME / 'video.sock'
@@ -72,7 +74,7 @@ def check() -> int:
             errors.append(f'缺少依赖：{path}')
     for name in (
         'ARK_DATA', 'ARK_DEVICES', 'ARK_MANAGER', 'ADB_SERVER_SOCKET',
-        'IDLE_SECONDS', 'ARK_STRETCH_DEVICE',
+        'IDLE_SECONDS',
     ):
         if not os.environ.get(name, '').strip():
             errors.append(f'缺少环境变量 {name}')
@@ -167,16 +169,23 @@ async def connect_loop() -> None:
 
 async def run() -> None:
     listener = bind_socket(SOCKET)
+    local = LocalAndroid(Path(os.environ['ARK_MANAGER']).parent, Path(os.environ['ARK_DEVICES']),
+                         RUNTIME / 'devices.list', SERVICE_GID)
+    os.environ['ARK_DEVICES'] = os.environ['ARK_LOCAL_DEVICES'] = str(local.runtime)
+    local_socket = RUNTIME / 'local-android.sock'
+    os.environ['ARK_LOCAL_ANDROID'] = str(local_socket)
+    server = await asyncio.start_unix_server(local.handle, sock=bind_socket(local_socket), limit=1024)
     ids = {'user': SERVICE_UID, 'group': SERVICE_GID, 'extra_groups': [SERVICE_GID]}
     adb = await spawn(
         # 板载 ADB 不支持带主机名的监听参数；不传 -a 时 tcp:端口仅绑定回环。
         [str(ADB), '-L', f'tcp:{adb_port()}', 'server', 'nodaemon'],
         adb_env(), **ids,
     )
-    idle = await spawn([str(VENV), '-EsBu', str(BIN / 'ark-idle.py')], child_env(str(ROOT), ROOT_PATH))
+    idle = await spawn([str(VENV), '-EsBu', str(Path(__file__).with_name('local_android.py')), str(BIN)], child_env(str(ROOT), ROOT_PATH))
     panel = await spawn([str(PANEL)], child_env(os.environ['ARK_DATA'], CHILD_PATH), **ids)
     log.info('已启动面板、ADB、空闲巡检和视频 socket；连接巡检 2 秒后开始')
     tasks = {
+        asyncio.create_task(server.serve_forever()),
         asyncio.create_task(accept_loop(listener)),
         asyncio.create_task(connect_loop()),
         asyncio.create_task(watch('adb', adb)),

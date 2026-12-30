@@ -42,8 +42,28 @@
     box-shadow: var(--scrmux-tb-shadow);
     box-sizing: border-box;
     user-select: none;
-    touch-action: none;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.24) transparent;
+    touch-action: pan-y;
     transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.toolbar-container::-webkit-scrollbar {
+    width: 4px;
+    height: 4px;
+}
+
+.toolbar-container::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.24);
+    border-radius: 2px;
+}
+
+/* 触摸拖动只从迷你按钮发起，其余区域让给上下滚动 */
+.toolbar-container .scrmux-tb-mini-btn {
+    touch-action: none;
 }
 
 .toolbar-container.is-dragging {
@@ -53,6 +73,9 @@
 
 .toolbar-container[data-orientation='horizontal'] {
     flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    touch-action: pan-x;
 }
 
 .scrmux-tb-items {
@@ -62,6 +85,7 @@
     flex-direction: inherit;
     align-items: center;
     gap: var(--scrmux-tb-gap);
+    flex-shrink: 0;
 }
 
 /* 按钮统一样式 */

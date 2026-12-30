@@ -6,9 +6,9 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
-	"os"
 	"scrmux/consts"
 	"scrmux/nexus"
+	"scrmux/sdriver/scrcpy"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -17,8 +17,8 @@ import (
 
 // 显示参数只用于已登录的主屏页面，不能作为服务端选择设备的依据。
 func (wm *WebMaster) serveScreen(c *gin.Context) {
-	device := os.Getenv("ARK_STRETCH_DEVICE")
-	if device == "" || device != c.Query("device_id") {
+	device := c.Query("device_id")
+	if !scrcpy.ArkDevice(device) {
 		c.FileFromFS("screen.html", http.FS(wm.staticFS))
 		return
 	}

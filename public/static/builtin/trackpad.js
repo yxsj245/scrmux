@@ -52,6 +52,8 @@ export default definePlugin({
     toolbarButtons: TRACKPAD_TOOLBAR_BUTTONS,
 
     setup(ctx) {
+        // 安卓手机直接触控即可，默认不显示触控板入口；桌面设备保留。
+        if (ctx.session.getConfigValue('device_type') === 'android') return;
         const surface = ctx.screen.getInputSurface();
         if (!surface) return;
 

@@ -41,8 +41,10 @@
     >
       <header class="dialog-header">
         <h2>{title}</h2>
-        <button type="button" class="icon-btn" onclick={onClose} aria-label="Close">
-          <span class="icon">close</span>
+        <button type="button" class="icon-btn" onclick={onClose} aria-label="关闭">
+          <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M6 6l12 12M18 6L6 18" />
+          </svg>
         </button>
       </header>
 

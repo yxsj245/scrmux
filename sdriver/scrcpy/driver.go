@@ -139,9 +139,10 @@ func New(config map[string]string) (_ *ScrcpyDriver, retErr error) {
 	}()
 
 	// 板端直连模式：准备容器必须在音频编码探测之前完成。
-	da.ark = newArkSession(config["device_id"])
-	if config["device_id"] != "" && config["device_id"] == os.Getenv("ARK_STRETCH_DEVICE") && da.ark == nil {
-		return nil, errors.New("指定的方舟设备缺少硬编接口，已禁止回退，请检查服务配置")
+	selection := arkSelect(config["device_id"])
+	da.ark = selection.session
+	if err := selection.reject(config["device_id"]); err != nil {
+		return nil, err
 	}
 	if da.ark != nil {
 		if config["new_display"] == "true" {
@@ -176,14 +177,42 @@ func New(config map[string]string) (_ *ScrcpyDriver, retErr error) {
 		return nil, err
 	}
 
+	var listener net.Listener
+	// 初始化失败时释放监听和已建立的连接。
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		if listener != nil {
+			listener.Close()
+		}
+		for _, conn := range []net.Conn{da.videoConn, da.audioConn, da.controlConn} {
+			if conn != nil {
+				conn.Close()
+			}
+		}
+	}()
+
 	localPort := SCRCPY_PROXY_PORT_DEFAULT
+	if da.ark != nil && selection.listMode {
+		// 受管本机设备各自使用独立回环端口，多台并发串流时不抢占固定端口。
+		listener, localPort, err = listenArkProxy()
+		if err != nil {
+			return nil, fmt.Errorf("无法监听本机安卓反连端口，请检查网络后重试：%w", err)
+		}
+	}
 	scrcpyServerPath := SCRCPY_SERVER_ANDROID_DST
 
-	SCRCPY_SERVER_LOCAL_PATH := os.TempDir() + "/scrcpy-server"
-	err = os.WriteFile(SCRCPY_SERVER_LOCAL_PATH, data, 0755)
+	// 多台设备同时启动时不能共用同一个待推送文件。
+	server, err := os.CreateTemp("", "scrcpy-server-*")
 	if err != nil {
-		log.Printf("[scrcpy] write scrcpy-server to local file failed: %v", err)
-		return nil, err
+		return nil, fmt.Errorf("创建安卓服务端临时文件失败，请检查临时目录后重试：%w", err)
+	}
+	defer os.Remove(server.Name())
+	_, err = server.Write(data)
+	closeErr := server.Close()
+	if err := errors.Join(err, closeErr); err != nil {
+		return nil, fmt.Errorf("写入安卓服务端临时文件失败，请检查磁盘后重试：%w", err)
 	}
 
 	da.adbClient.ReverseRemove(fmt.Sprintf("localabstract:scrcpy_%s", da.scid))
@@ -195,37 +224,24 @@ func New(config map[string]string) (_ *ScrcpyDriver, retErr error) {
 	}
 	log.Printf("[scrcpy] set up reverse tunnel success: localabstract:scrcpy_%s -> tcp:%s", da.scid, localPort)
 
-	err = da.adbClient.PushScrcpyServer(SCRCPY_SERVER_LOCAL_PATH, SCRCPY_SERVER_ANDROID_DST)
+	err = da.adbClient.PushScrcpyServer(server.Name(), SCRCPY_SERVER_ANDROID_DST)
 	if err != nil {
 		log.Printf("[scrcpy] Push scrcpy-server failed: %v", err)
 		return nil, err
 	}
-	os.Remove(SCRCPY_SERVER_LOCAL_PATH)
-	// }
 
-	listenAddr := ":" + localPort
-	if os.Getenv("ARK_VIDEO") != "" {
-		// 板端的全部 ADB 反连都走本机，不能因选择其它设备而放开监听。
-		listenAddr = "127.0.0.1:" + localPort
-	}
-	listener, err := net.Listen("tcp", listenAddr)
-	if err != nil {
-		log.Printf("[scrcpy] cannot listen on port %s: %v", localPort, err)
-		return nil, err
-	}
-
-	// Release everything acquired so far when New fails after this point.
-	defer func() {
-		if retErr == nil {
-			return
+	if listener == nil {
+		listenAddr := ":" + localPort
+		if os.Getenv("ARK_VIDEO") != "" {
+			// 板端的全部 ADB 反连都走本机，不能因选择其它设备而放开监听。
+			listenAddr = "127.0.0.1:" + localPort
 		}
-		listener.Close()
-		for _, conn := range []net.Conn{da.videoConn, da.audioConn, da.controlConn} {
-			if conn != nil {
-				conn.Close()
-			}
+		listener, err = net.Listen("tcp", listenAddr)
+		if err != nil {
+			log.Printf("[scrcpy] cannot listen on port %s: %v", localPort, err)
+			return nil, err
 		}
-	}()
+	}
 
 	// da.adbClient.cancel()
 	log.Printf("[scrcpy] driver config: %v", config)

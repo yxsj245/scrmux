@@ -1,10 +1,11 @@
 <script module lang="ts">
-  export type AddDeviceKind = 'android' | 'gamestream' | 'vnc';
+  export type AddDeviceKind = 'local-android' | 'android' | 'gamestream' | 'vnc';
 </script>
 
 <script lang="ts">
   import Modal from '../../lib/components/Modal.svelte';
   import AndroidWizard from './AndroidWizard.svelte';
+  import LocalAndroidWizard from './LocalAndroidWizard.svelte';
   import GameStreamWizard from './GameStreamWizard.svelte';
   import VncWizard from './VncWizard.svelte';
   import type { Device } from '../../lib/types/device';
@@ -21,6 +22,7 @@
   } = $props();
 
   const titles: Record<AddDeviceKind, string> = {
+    'local-android': '添加本机安卓',
     android: i18n.t('wizard.android_title'),
     gamestream: i18n.t('wizard.gamestream_title'),
     vnc: i18n.t('wizard.vnc_title'),
@@ -33,7 +35,9 @@
   width="520px"
   {onClose}
 >
-  {#if kind === 'android'}
+  {#if kind === 'local-android'}
+    <LocalAndroidWizard {onClose} />
+  {:else if kind === 'android'}
     <AndroidWizard {onClose} {onStreamDevice} />
   {:else if kind === 'gamestream'}
     <GameStreamWizard {onClose} />

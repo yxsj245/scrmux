@@ -12,7 +12,7 @@ User=root
 WorkingDirectory=/opt/scrmux
 EnvironmentFile=/opt/scrmux/ark.env
 EnvironmentFile=-/opt/scrmux/lucky-http.env
-EnvironmentFile=/opt/scrmux/ark/display.env
+EnvironmentFile=-/opt/scrmux/ark/display.env
 Environment=HOME=/opt/scrmux
 Environment=PYTHONUNBUFFERED=1
 Environment=ARK_SERVICE_USER=scrmux

@@ -63,6 +63,13 @@ class DisplayTest(unittest.TestCase):
                 patch.object(mpp, 'display_geometry', side_effect=[(1, 2400, 1080, 2400, 1080, (1080, 2400)), ready]):
             self.assertEqual(mpp.wait_mode('test', (1080, 2320)), ready)
 
+    def test_android16_display(self):
+        dump = (b'GLES: Mesa, Mali-G610 MC4 (Panfrost)\nactiveMode={id=1, resolution=1080x2320, vsyncRate=60.00 Hz}\n'
+                b'framebufferSpace=ProjectionSpace{bounds=Rect(0, 0, 1080, 2320), content=Rect(0, 0, 1080, 2320)}')
+        ready = (0, 1080, 2320, 1080, 2320, (1080, 2320))
+        with patch.object(mpp.subprocess, 'check_output', return_value=dump), patch.object(mpp, 'display_geometry', return_value=ready):
+            self.assertEqual(mpp.wait_mode('test', (1080, 2320)), ready)
+
     def test_game_rotation_and_safe_transpose(self):
         native = (1600, 2560)
         start = (0, *native, *native, native)

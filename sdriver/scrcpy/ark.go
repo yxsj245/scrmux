@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -29,7 +32,8 @@ var (
 )
 
 // arkSession 是板端 MPP 直连模式的会话参数。该模式只在 ARK_VIDEO 指向 Unix
-// 套接字、且设备地址是本机回环端口时启用；其它设备仍走原有 ADB 路径。
+// 套接字、且设备地址是本机回环端口时启用；配置了 ARK_LOCAL_DEVICES 时还必须
+// 在受管清单中，其它设备仍走原有 ADB 路径。
 type arkSession struct {
 	socket    string
 	port      string
@@ -37,8 +41,94 @@ type arkSession struct {
 	requested atomic.Pointer[arkGeometry]
 }
 
+func arkReadLocalDevices(path string) []string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var devices []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if comment := strings.IndexByte(line, '#'); comment >= 0 {
+			line = line[:comment]
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		port, err := strconv.Atoi(fields[0])
+		if err != nil || port < 1 || port > 65535 || strconv.Itoa(port) != fields[0] {
+			continue
+		}
+		devices = append(devices, "127.0.0.1:"+fields[0])
+	}
+	return devices
+}
+
+// ArkManagedDevices 返回本机受管的安卓 ADB 地址。配置了 ARK_LOCAL_DEVICES 时，
+// 只取该清单（每行「端口 空白 名字」，# 之后为注释）；未配置清单时兼容旧的
+// 单设备 ARK_STRETCH_DEVICE。
+func ArkManagedDevices() []string {
+	if path := os.Getenv("ARK_LOCAL_DEVICES"); path != "" {
+		return arkReadLocalDevices(path)
+	}
+	if device := os.Getenv("ARK_STRETCH_DEVICE"); device != "" {
+		return []string{device}
+	}
+	return nil
+}
+
+// arkSelection 是一次受管设备判定的结果，避免同一设备重复读取清单。
+type arkSelection struct {
+	session  *arkSession
+	listMode bool
+	managed  bool
+}
+
+func arkSelect(deviceID string) arkSelection {
+	path := os.Getenv("ARK_LOCAL_DEVICES")
+	selection := arkSelection{listMode: path != ""}
+	selection.managed = slices.Contains(ArkManagedDevices(), deviceID)
+	socket := os.Getenv("ARK_VIDEO")
+	match := arkLoopbackPattern.FindStringSubmatch(deviceID)
+	if socket == "" || match == nil || selection.listMode && !selection.managed {
+		return selection
+	}
+	selection.session = &arkSession{socket: socket, port: match[1]}
+	return selection
+}
+
+// reject 返回本机设备不允许进入普通 ADB 串流的原因。旧部署只在指定设备缺少
+// 硬编接口时拒绝；清单模式还拒绝未登记的回环设备，避免绕过受管端校验退到
+// 软编。普通非回环设备和非受管部署不受影响。
+func (s arkSelection) reject(deviceID string) error {
+	if s.listMode && !s.managed && arkLoopbackPattern.MatchString(deviceID) {
+		return errors.New("该本机回环设备尚未登记，请先在面板添加本机安卓后再串流")
+	}
+	if s.managed && s.session == nil {
+		return errors.New("本机安卓缺少硬编接口，已禁止回退，请检查服务配置后重试")
+	}
+	return nil
+}
+
+// ArkAdaptive 判断设备是否由清单或旧配置指定并可使用方舟模式。
 func ArkAdaptive(id string) bool {
-	return id != "" && id == os.Getenv("ARK_STRETCH_DEVICE") && newArkSession(id) != nil
+	selection := arkSelect(id)
+	return selection.managed && selection.session != nil
+}
+
+// ArkDevice 判断设备是否由清单或旧配置指定为方舟受管设备。
+func ArkDevice(id string) bool {
+	return arkSelect(id).managed
+}
+
+// listenArkProxy 为清单模式下的受管设备分配独立的回环代理端口，避免多台并发
+// 串流抢占固定端口。
+func listenArkProxy() (net.Listener, string, error) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, "", err
+	}
+	return listener, strconv.Itoa(listener.Addr().(*net.TCPAddr).Port), nil
 }
 
 func arkSize(display string) (*arkGeometry, error) {
@@ -87,18 +177,6 @@ func (da *ScrcpyDriver) ArkFailure() string {
 		return *reason
 	}
 	return "硬编串流中断，请检查合成器与 MPP 后重新连接"
-}
-
-func newArkSession(deviceID string) *arkSession {
-	socket := os.Getenv("ARK_VIDEO")
-	if socket == "" {
-		return nil
-	}
-	match := arkLoopbackPattern.FindStringSubmatch(deviceID)
-	if match == nil {
-		return nil
-	}
-	return &arkSession{socket: socket, port: match[1]}
 }
 
 // prepare 请求板端准备容器。未登记的端口会在特权端校验中失败，从而阻止回环

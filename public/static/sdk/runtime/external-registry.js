@@ -3,6 +3,11 @@ import { SDK_VERSION } from '../index.js';
 
 export const STORAGE_EXTERNAL_KEY = 'scrmux:plugins:external';
 export const STORAGE_DISABLED_KEY = 'scrmux:plugins:disabled';
+const CORE_CONTROLS_KEY = 'scrmux:plugins:core-controls';
+const OPTIONAL_BUILTINS = [
+    'toolbar-layout', 'clipboard', 'share', 'files-android', 'terminal',
+    'ocr-translate', 'websr', 'mcp-agent', 'mcp-visualizer',
+];
 export const STORAGE_REGISTRY_URL_KEY = 'scrmux:plugin-store:registry-url';
 export const DEFAULT_REGISTRY_URL = 'https://scrmux.github.io/scrmux-plugins/registry.json';
 /**
@@ -106,19 +111,21 @@ export class ExternalPluginRegistry {
      */
     loadDisabledIds() {
         const result = new Set();
-        if (!this.storage) return result;
         try {
-            const raw = this.storage.getItem(this.disabledKey);
-            if (!raw) return result;
-            const list = JSON.parse(raw);
+            const raw = this.storage?.getItem(this.disabledKey);
+            const list = raw ? JSON.parse(raw) : [];
             if (Array.isArray(list)) {
                 for (const id of list) {
                     if (typeof id === 'string' && id) result.add(id);
                 }
             }
+            if (raw && this.storage.getItem(CORE_CONTROLS_KEY)) return result;
         } catch (err) {
-            console.warn('[ExternalPluginRegistry] Failed to restore disabled plugin list:', err);
+            console.warn('未能读取插件偏好，本次使用默认工具栏。', err);
         }
+        // 两处插件商店共用同一默认值，迁移一次后保留用户手动启用的功能。
+        for (const id of OPTIONAL_BUILTINS) result.add(`scrmux.builtin.${id}`);
+        this.saveDisabledIds(result);
         return result;
     }
 
@@ -129,6 +136,7 @@ export class ExternalPluginRegistry {
         if (!this.storage) return;
         try {
             this.storage.setItem(this.disabledKey, JSON.stringify(Array.from(disabledIds)));
+            this.storage.setItem(CORE_CONTROLS_KEY, '1');
         } catch (err) {
             console.warn('[ExternalPluginRegistry] Failed to persist disabled plugin IDs:', err);
         }

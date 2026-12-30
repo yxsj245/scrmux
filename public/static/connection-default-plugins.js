@@ -11,6 +11,7 @@ export const BUILTIN_PLUGIN_URLS = [
     '/static/builtin/trackpad.js',
     '/static/builtin/ocr-translate.js',
     '/static/builtin/fullscreen.js',
+    '/static/builtin/session-controls.js',
     '/static/builtin/websr.js',
     '/static/builtin/keyboard.js',
     '/static/builtin/mouse.js',

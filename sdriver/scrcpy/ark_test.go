@@ -6,6 +6,9 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,8 +16,13 @@ import (
 	"scrmux/sdriver"
 )
 
+func newArkSession(id string) *arkSession { return arkSelect(id).session }
+
+func arkRejectStreaming(id string) error { return arkSelect(id).reject(id) }
+
 func TestNewArkSessionDetection(t *testing.T) {
 	t.Setenv("ARK_VIDEO", "/run/scrmux-ark.sock")
+	t.Setenv("ARK_LOCAL_DEVICES", "")
 	session := newArkSession("127.0.0.1:5557")
 	if session == nil || session.port != "5557" || session.socket != "/run/scrmux-ark.sock" {
 		t.Fatalf("loopback device session = %+v", session)
@@ -27,6 +35,124 @@ func TestNewArkSessionDetection(t *testing.T) {
 	t.Setenv("ARK_VIDEO", "")
 	if session := newArkSession("127.0.0.1:5557"); session != nil {
 		t.Fatalf("empty ARK_VIDEO must disable native MPP, got %+v", session)
+	}
+}
+
+func TestArkManagedDeviceSelection(t *testing.T) {
+	t.Setenv("ARK_VIDEO", "/run/scrmux-ark/video.sock")
+	t.Setenv("ARK_LOCAL_DEVICES", "")
+	t.Setenv("ARK_STRETCH_DEVICE", "127.0.0.1:5557")
+
+	// 旧部署：ArkAdaptive 只认 ARK_STRETCH_DEVICE，但任意回环设备仍按原行为进入硬编 prepare。
+	if !ArkAdaptive("127.0.0.1:5557") || ArkAdaptive("127.0.0.1:5558") {
+		t.Fatal("旧部署的 ArkAdaptive 应只认 ARK_STRETCH_DEVICE")
+	}
+	if session := newArkSession("127.0.0.1:5558"); session == nil {
+		t.Fatal("旧部署下任意回环设备必须继续进入硬编 prepare，不能退到普通 ADB")
+	}
+	if err := arkRejectStreaming("127.0.0.1:5558"); err != nil {
+		t.Fatalf("旧部署不能拒绝未指定的回环设备：%v", err)
+	}
+	t.Setenv("ARK_VIDEO", "")
+	if err := arkRejectStreaming("127.0.0.1:5557"); err == nil || !strings.Contains(err.Error(), "硬编接口") {
+		t.Fatalf("旧部署指定设备缺少硬编接口时必须拒绝串流，实际 %v", err)
+	}
+
+	listPath := filepath.Join(t.TempDir(), "devices.list")
+	content := "# 本机受管设备\n5557 box-Android12\n5558 box-Android13 # 行内注释\n" +
+		"5561 My Phone\nbad name\n5557\n0 zero\n65536 big\n0666 leading\n"
+	if err := os.WriteFile(listPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARK_VIDEO", "/run/scrmux-ark/video.sock")
+	t.Setenv("ARK_LOCAL_DEVICES", listPath)
+	t.Setenv("ARK_STRETCH_DEVICE", "127.0.0.1:5560")
+	devices := ArkManagedDevices()
+	want := []string{"127.0.0.1:5557", "127.0.0.1:5558", "127.0.0.1:5561"}
+	if len(devices) != len(want) {
+		t.Fatalf("受管设备 = %q, want %q", devices, want)
+	}
+	for i := range want {
+		if devices[i] != want[i] {
+			t.Fatalf("受管设备 = %q, want %q", devices, want)
+		}
+	}
+	for _, id := range want {
+		if !ArkAdaptive(id) {
+			t.Fatalf("%s 应支持方舟自适应", id)
+		}
+		if err := arkRejectStreaming(id); err != nil {
+			t.Fatalf("清单内设备 %s 不应被拒绝：%v", id, err)
+		}
+	}
+	if ArkAdaptive("127.0.0.1:5560") || ArkAdaptive("127.0.0.1:5559") {
+		t.Fatal("清单模式下旧指定设备与未登记回环地址都不能进入方舟模式")
+	}
+	if newArkSession("127.0.0.1:5559") != nil {
+		t.Fatal("清单模式下未登记的回环设备不能进入硬编 prepare")
+	}
+	if err := arkRejectStreaming("127.0.0.1:5559"); err == nil || !strings.Contains(err.Error(), "添加本机安卓") {
+		t.Fatalf("清单模式下未登记回环设备必须拒绝并提示先添加本机安卓，实际 %v", err)
+	}
+	if err := arkRejectStreaming("192.168.1.10:5555"); err != nil {
+		t.Fatalf("普通内网 Android 不应受本机清单影响：%v", err)
+	}
+
+	emptyPath := filepath.Join(t.TempDir(), "empty.list")
+	if err := os.WriteFile(emptyPath, []byte("# 空清单\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARK_LOCAL_DEVICES", emptyPath)
+	t.Setenv("ARK_STRETCH_DEVICE", "127.0.0.1:5557")
+	if ArkAdaptive("127.0.0.1:5557") || len(ArkManagedDevices()) != 0 {
+		t.Fatal("清单为空也必须以清单为准，不回退旧变量")
+	}
+	if err := arkRejectStreaming("127.0.0.1:5557"); err == nil || !strings.Contains(err.Error(), "添加本机安卓") {
+		t.Fatalf("清单为空时未登记回环设备也必须拒绝，实际 %v", err)
+	}
+
+	t.Setenv("ARK_LOCAL_DEVICES", listPath)
+	t.Setenv("ARK_VIDEO", "")
+	if ArkAdaptive("127.0.0.1:5557") || newArkSession("127.0.0.1:5557") != nil {
+		t.Fatal("缺少 ARK_VIDEO 时不能进入方舟模式")
+	}
+	if err := arkRejectStreaming("127.0.0.1:5557"); err == nil || !strings.Contains(err.Error(), "硬编接口") {
+		t.Fatalf("清单内设备缺少硬编接口时必须拒绝串流，实际 %v", err)
+	}
+	if err := arkRejectStreaming("192.168.1.10:5555"); err != nil {
+		t.Fatalf("普通内网 Android 不应受影响：%v", err)
+	}
+
+	// 非受管部署：没有 ARK_VIDEO 和本机清单时保持原普通 ADB 行为。
+	t.Setenv("ARK_LOCAL_DEVICES", "")
+	t.Setenv("ARK_STRETCH_DEVICE", "")
+	if ArkAdaptive("127.0.0.1:5557") || newArkSession("127.0.0.1:5557") != nil {
+		t.Fatal("非受管部署不应进入方舟模式")
+	}
+	if err := arkRejectStreaming("127.0.0.1:5557"); err != nil {
+		t.Fatalf("非受管部署不应拒绝普通回环设备：%v", err)
+	}
+}
+
+func TestArkListenersUseDistinctLoopbackPorts(t *testing.T) {
+	first, firstPort, err := listenArkProxy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, secondPort, err := listenArkProxy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if firstPort == secondPort {
+		t.Fatalf("两台受管设备不能共用代理端口：%s", firstPort)
+	}
+	for _, listener := range []net.Listener{first, second} {
+		addr, ok := listener.Addr().(*net.TCPAddr)
+		if !ok || addr.IP.String() != "127.0.0.1" || addr.Port == 0 {
+			t.Fatalf("受管代理必须监听独立回环端口：%v", listener.Addr())
+		}
 	}
 }
 

@@ -16,25 +16,37 @@
   let addMenuOpen = $state(false);
   let player: HTMLDivElement;
   let streamUrl = $state("");
-  let fullscreenFailed = $state(false);
+  let frame = $state<HTMLIFrameElement>();
 
   async function enterFullscreen() {
     try {
       await player.requestFullscreen({ navigationUI: "hide" });
-      fullscreenFailed = false;
     } catch {
-      fullscreenFailed = true;
+      // 浏览器不允许全屏时仍可在窗口内操作，在侧栏重试。
     }
   }
 
   function closePlayer() {
     if (document.fullscreenElement === player) void document.exitFullscreen();
     streamUrl = "";
-    fullscreenFailed = false;
   }
 
-  function syncFullscreen() {
-    if (streamUrl) fullscreenFailed = !document.fullscreenElement;
+  function checkPlayerPage() {
+    // 登录过期或反代返回错误页时，子页没有工具栏可供退出。
+    if (streamUrl && !frame?.contentDocument?.getElementById("toolbar-container")) {
+      closePlayer();
+      toast.show("串流页面未能加载，请确认登录状态和网络后重试。", "error");
+    }
+  }
+
+  function handlePlayerMessage(event: MessageEvent) {
+    if (!streamUrl || !frame || event.origin !== location.origin || event.source !== frame.contentWindow) return;
+    if (event.data === "scrmux:close") {
+      closePlayer();
+    } else if (event.data === "scrmux:fullscreen") {
+      if (document.fullscreenElement === player) void document.exitFullscreen();
+      else void enterFullscreen();
+    }
   }
   let addMenuWrap: HTMLDivElement | undefined = $state();
 
@@ -135,24 +147,17 @@
     await devicesStore.removeDevice(uuid);
   }
 
-  function openAddWizard(kind: "android" | "gamestream" | "vnc") {
+  function openAddWizard(kind: AddDeviceKind) {
     addMenuOpen = false;
     wizardKind = kind;
   }
 </script>
 
-<svelte:window onclick={handleWindowClick} />
-<svelte:document onfullscreenchange={syncFullscreen} />
+<svelte:window onclick={handleWindowClick} onmessage={handlePlayerMessage} />
 
 <div bind:this={player} class="ark-player" hidden={!streamUrl}>
   {#if streamUrl}
-    <iframe title="方舟串流" src={streamUrl} allow="fullscreen; autoplay; clipboard-read; clipboard-write"></iframe>
-    {#if fullscreenFailed}
-      <button class="retry" onclick={enterFullscreen} title="进入全屏" aria-label="进入全屏"><span class="icon" aria-hidden="true">fullscreen</span></button>
-    {/if}
-    <button class="leave" title="退出串流" aria-label="退出串流" onclick={closePlayer}>
-      <span class="icon" aria-hidden="true">close</span>
-    </button>
+    <iframe bind:this={frame} title="安卓串流" src={streamUrl} onload={checkPlayerPage} allow="fullscreen; autoplay; clipboard-read; clipboard-write"></iframe>
   {/if}
 </div>
 
@@ -190,6 +195,13 @@
 
         {#if addMenuOpen}
           <div class="add-menu" role="menu">
+            <button type="button" role="menuitem" onclick={() => openAddWizard("local-android")}>
+              <span class="icon" aria-hidden="true">android</span>
+              <div>
+                <div class="m-title">添加本机安卓</div>
+                <div class="m-desc">选择服务器上的 reDroid 容器</div>
+              </div>
+            </button>
             <button
               type="button"
               role="menuitem"
@@ -415,12 +427,6 @@
 <style>
   .ark-player { position: fixed; inset: 0; z-index: 10000; background: black; }
   .ark-player iframe { display: block; width: 100%; height: 100%; border: 0; }
-  .ark-player button {
-    position: absolute; top: max(6px, env(safe-area-inset-top)); min-height: 44px;
-    background: rgb(20 23 27 / 85%); color: white; border: 0; border-radius: 8px;
-  }
-  .leave { right: max(6px, env(safe-area-inset-right)); width: 44px; display: grid; place-items: center; }
-  .retry { right: max(56px, calc(env(safe-area-inset-right) + 56px)); width: 44px; display: grid; place-items: center; }
   .page {
     display: flex;
     flex-direction: column;
@@ -526,7 +532,9 @@
     position: absolute;
     top: 44px;
     right: 0;
-    width: 248px;
+    width: min(248px, calc(100vw - 32px));
+    max-height: 55dvh;
+    overflow-y: auto;
     padding: 6px;
     border-radius: 12px;
     background: var(--bg-elevated);

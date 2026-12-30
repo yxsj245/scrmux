@@ -16,7 +16,7 @@ export const FULLSCREEN_TOOLBAR_BUTTONS = [
     },
 ];
 
-function getFullscreenElement() {
+function localFullscreenElement() {
     return (
         document.fullscreenElement ||
         document.webkitFullscreenElement ||
@@ -26,7 +26,30 @@ function getFullscreenElement() {
     );
 }
 
+// 内嵌在控制台同源父页时，全屏由父页统一切换；读父页状态同步按钮文案。
+function getParentDocument() {
+    if (window.parent === window) return null;
+    try {
+        return window.parent.document;
+    } catch {
+        return null;
+    }
+}
+
+function getFullscreenElement() {
+    if (localFullscreenElement()) return localFullscreenElement();
+    const parentDoc = getParentDocument();
+    return (
+        parentDoc?.fullscreenElement ||
+        parentDoc?.webkitFullscreenElement ||
+        parentDoc?.mozFullScreenElement ||
+        parentDoc?.msFullscreenElement ||
+        null
+    );
+}
+
 async function syncKeyboardLock(isFullscreen) {
+    if (window.parent !== window) return;
     if (!navigator.keyboard || typeof navigator.keyboard.lock !== 'function') return;
     try {
         if (isFullscreen) {
@@ -52,8 +75,13 @@ export default definePlugin({
 
     setup(ctx) {
         function enterFullscreen() {
+            if (window.parent !== window) {
+                window.parent.postMessage('scrmux:fullscreen', window.location.origin);
+                return;
+            }
             // 必须让包裹两个 canvas 的外层容器进入全屏，不能只让单层 canvas 全屏
-            const target = ctx.screen.getContainer();
+            // 独立页连工具栏一起全屏，否则全屏后没有可点的退出全屏入口
+            const target = document.getElementById('main-container') || ctx.screen.getContainer();
             if (!target) return;
 
             const requestMethod =
@@ -75,7 +103,7 @@ export default definePlugin({
         }
 
         function exitFullscreen() {
-            if (!getFullscreenElement()) return;
+            if (!localFullscreenElement()) return;
 
             const exitMethod =
                 document.exitFullscreen ||
@@ -96,7 +124,11 @@ export default definePlugin({
         }
 
         function toggleFullscreen() {
-            if (getFullscreenElement()) {
+            if (window.parent !== window) {
+                window.parent.postMessage('scrmux:fullscreen', window.location.origin);
+                return;
+            }
+            if (localFullscreenElement()) {
                 exitFullscreen();
             } else {
                 enterFullscreen();
@@ -146,6 +178,12 @@ export default definePlugin({
         for (const evt of fullscreenEvents) {
             document.addEventListener(evt, handleFullscreenChange, { signal: ctx.signal });
         }
+        const parentDoc = getParentDocument();
+        if (parentDoc) {
+            for (const evt of fullscreenEvents) {
+                parentDoc.addEventListener(evt, handleFullscreenChange, { signal: ctx.signal });
+            }
+        }
 
         // 暴露跨插件服务（供快捷键或手势插件调用）
         ctx.services.register('fullscreen:toggle', toggleFullscreen);
@@ -157,7 +195,7 @@ export default definePlugin({
 
         ctx.onCleanup(() => {
             syncKeyboardLock(false);
-            if (getFullscreenElement()) {
+            if (localFullscreenElement()) {
                 exitFullscreen();
             }
         });

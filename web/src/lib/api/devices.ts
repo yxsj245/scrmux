@@ -1,5 +1,37 @@
 import type { Device, StreamingStatus } from '../types/device';
-import { authedFetch } from './http';
+import { authedFetch, extractErrorMessage, readResponseBody } from './http';
+
+export interface LocalAndroid {
+  name: string;
+  port: number;
+  state: string;
+  registered: boolean;
+  reason?: string;
+}
+
+const localAndroidPath = '/api/device/local-android';
+
+export async function listLocalAndroid(): Promise<LocalAndroid[]> {
+  const res = await authedFetch(localAndroidPath, { cache: 'no-store' });
+  const body = await readResponseBody(res);
+  if (!res.ok || !Array.isArray(body.json?.devices)) {
+    throw new Error(extractErrorMessage(body, `无法读取本机容器（HTTP ${res.status}），请检查服务后重试。`));
+  }
+  return body.json.devices;
+}
+
+export async function addLocalAndroid({ name, port }: LocalAndroid): Promise<string> {
+  const res = await authedFetch(localAndroidPath, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, port }),
+  });
+  const body = await readResponseBody(res);
+  if (!res.ok || typeof body.json?.device_id !== 'string') {
+    throw new Error(extractErrorMessage(body, `添加本机安卓失败（HTTP ${res.status}），请刷新后重试。`));
+  }
+  return body.json.device_id;
+}
 
 export async function fetchDeviceList(): Promise<Device[]> {
   const res = await authedFetch('/api/device/list');

@@ -1,4 +1,6 @@
 // 留白按设备像素保存，画布布局使用 CSS 像素。尺寸上限按长短边判断，允许竖屏。
+import { i18n } from '/static/i18n.js';
+
 export function renderSize(width, height, left, right) {
     const w = Math.round(width) - left - right;
     const h = Math.round(height);
@@ -16,14 +18,18 @@ export async function preparePhoneStretch(config, send) {
     box.classList.add('scrmux-phone-stretch');
     const panel = document.createElement('details');
     panel.id = 'ark-display';
-    panel.innerHTML = `<summary title="调整左右留白">显示调整</summary>
-        <section>
-          <label>左侧留白<input type="range" min="0" step="2" value="0"><output></output></label>
-          <label>右侧留白<input type="range" min="0" step="2" value="0"><output></output></label>
+    const displayLabel = i18n.t('display_adjust');
+    panel.innerHTML = `<summary title="${displayLabel}" aria-label="${displayLabel}"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg></summary>
+        <section popover="manual">
+          <label><span>左侧留白</span><input type="range" min="0" step="2" value="0"><output></output></label>
+          <label><span>右侧留白</span><input type="range" min="0" step="2" value="0"><output></output></label>
           <footer><span role="status"></span><button type="button">恢复默认</button></footer>
           <div role="alert"></div>
         </section>`;
-    box.append(panel);
+    const toolbar = document.getElementById('toolbar-container');
+    (toolbar || box).append(panel);
+    const section = panel.querySelector('section');
+    const supportsPopover = typeof section.showPopover === 'function';
     const sliders = [...panel.querySelectorAll('input')];
     const status = panel.querySelector('[role=status]');
     const warning = panel.querySelector('[role=alert]');
@@ -87,6 +93,65 @@ export async function preparePhoneStretch(config, send) {
         slider.oninput = () => { gaps[i] = slider.valueAsNumber; save(); };
     });
     panel.querySelector('button').onclick = () => { gaps = [0, 0]; save(); };
+    // 滑杆面板用 popover 放到顶层并贴靠侧栏外侧，不撑宽、不裁切侧栏。
+    function placeSection() {
+        if (!panel.open || !supportsPopover) return;
+        const trigger = panel.querySelector('summary').getBoundingClientRect();
+        const rect = section.getBoundingClientRect();
+        const margin = 8;
+        let left;
+        let top;
+        if (toolbar?.dataset.orientation === 'horizontal') {
+            left = trigger.left + trigger.width / 2 - rect.width / 2;
+            top = trigger.top - rect.height - margin;
+            if (top < margin) top = trigger.bottom + margin;
+        } else {
+            left = trigger.left - rect.width - margin;
+            if (left < margin) left = trigger.right + margin;
+            top = trigger.top;
+        }
+        left = Math.max(margin, Math.min(left, window.innerWidth - rect.width - margin));
+        top = Math.max(margin, Math.min(top, window.innerHeight - rect.height - margin));
+        section.style.left = `${Math.round(left)}px`;
+        section.style.top = `${Math.round(top)}px`;
+    }
+    const popoverOpen = () => supportsPopover && section.matches(':popover-open');
+    function closePanel(event) {
+        if (panel.open && !panel.contains(event.target)) panel.open = false;
+    }
+    function closePanelOnEscape(event) {
+        if (event.key === 'Escape' && panel.open) panel.open = false;
+    }
+    function onResize() {
+        measure();
+        placeSection();
+    }
+    const toolbarObserver = typeof MutationObserver === 'undefined' ? null : new MutationObserver(placeSection);
+    panel.addEventListener('toggle', () => {
+        if (!supportsPopover) {
+            if (panel.open) panel.scrollIntoView({ block: 'end', inline: 'nearest' });
+            return;
+        }
+        if (panel.open) {
+            try {
+                if (!popoverOpen()) section.showPopover();
+            } catch {
+                // 宿主不支持或拒绝 popover 时退回栏内展开
+                section.removeAttribute('popover');
+                panel.scrollIntoView({ block: 'end', inline: 'nearest' });
+                return;
+            }
+            placeSection();
+            requestAnimationFrame(placeSection);
+        } else if (popoverOpen()) {
+            section.hidePopover();
+        }
+    });
+    document.addEventListener('pointerdown', closePanel, true);
+    document.addEventListener('keydown', closePanelOnEscape, true);
+    if (toolbar && toolbarObserver) {
+        toolbarObserver.observe(toolbar, { attributes: true, attributeFilter: ['style', 'data-orientation'] });
+    }
     // 等待外层全屏元素布局，不能在新标签页里消耗已过期的用户手势。
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     measure();
@@ -100,7 +165,7 @@ export async function preparePhoneStretch(config, send) {
     }
     const observer = new ResizeObserver(measure);
     observer.observe(box);
-    window.addEventListener('resize', measure);
+    window.addEventListener('resize', onResize);
     return {
         permission(value) {
             master = value === 7 && config.join !== 'true';
@@ -121,7 +186,11 @@ export async function preparePhoneStretch(config, send) {
             clearTimeout(timer);
             clearTimeout(timeout);
             observer.disconnect();
-            window.removeEventListener('resize', measure);
+            window.removeEventListener('resize', onResize);
+            document.removeEventListener('pointerdown', closePanel, true);
+            document.removeEventListener('keydown', closePanelOnEscape, true);
+            toolbarObserver?.disconnect();
+            if (popoverOpen()) section.hidePopover();
         },
     };
 }

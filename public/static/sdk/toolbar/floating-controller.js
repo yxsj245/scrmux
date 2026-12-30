@@ -262,13 +262,26 @@ export class ToolbarFloatingController {
             (e) => {
                 if (
                     e.target instanceof Element &&
-                    e.target.closest('input, textarea, select, [contenteditable="true"]')
+                    e.target.closest('input, textarea, select, summary, label, [contenteditable="true"]')
                 ) {
                     return;
                 }
                 e.preventDefault();
             },
             { signal }
+        );
+
+        // 横向吸附时把纵向滚轮转成横向滚动，纵向吸附时沿用浏览器默认滚动
+        this.container.addEventListener(
+            'wheel',
+            (e) => {
+                const el = this.container;
+                if (this.state.orientation === 'horizontal' && el.scrollWidth > el.clientWidth) {
+                    el.scrollLeft += e.deltaY;
+                    e.preventDefault();
+                }
+            },
+            { passive: false, signal }
         );
 
         // 兜底：防止触屏点击或脚本调用把焦点留在按钮上，导致后续 Enter / Space 误触
@@ -313,6 +326,21 @@ export class ToolbarFloatingController {
                 if (
                     this.state.handleSelector &&
                     !e.target.closest(this.state.handleSelector)
+                ) {
+                    return;
+                }
+                // 触屏只允许从迷你按钮拖动工具栏，其余位置留给上下滚动
+                if (
+                    e.pointerType === 'touch' &&
+                    !(e.target instanceof Element &&
+                        e.target.closest(this.state.handleSelector || '.scrmux-tb-mini-btn'))
+                ) {
+                    return;
+                }
+                // 让滑杆、折叠标题、输入框自己处理拖动，避免拖动控件时连带拖动整个工具栏
+                if (
+                    e.target instanceof Element &&
+                    e.target.closest('input, textarea, select, summary, label, [contenteditable="true"]')
                 ) {
                     return;
                 }

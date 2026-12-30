@@ -208,6 +208,9 @@ func (wm *WebMaster) registerAPIRoutes(api *gin.RouterGroup) {
 	if consts.DEMO_MODE {
 		return
 	}
+	api.GET("/device/local-android", wm.handleLocalAndroidList)
+	api.POST("/device/local-android", wm.handleLocalAndroidAdd)
+
 	serverCfg := api.Group("/config", wm.denyPINLogin())
 	{
 		serverCfg.GET("", wm.handleGetConfig)

@@ -1,0 +1,7 @@
+--- bin/prepare.sh
++++ bin/prepare.sh
+@@ -25,3 +25,3 @@
+     running) ;;
+-    exited)
++    exited|created)
+         [[ $(realpath -e -- "$data") == "$data" && -f $DATA_ROOT/$name/.initialized ]] &&

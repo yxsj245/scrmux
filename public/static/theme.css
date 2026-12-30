@@ -128,8 +128,35 @@ body::before {
     box-shadow: var(--scrmux-tb-shadow);
     box-sizing: border-box;
     user-select: none;
-    touch-action: none;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.24) transparent;
+    touch-action: pan-y;
     transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.toolbar-container::-webkit-scrollbar {
+    width: 4px;
+    height: 4px;
+}
+
+.toolbar-container::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.24);
+    border-radius: 2px;
+}
+
+/* 触摸拖动只从迷你按钮发起，其余区域让给上下滚动 */
+.toolbar-container .scrmux-tb-mini-btn {
+    touch-action: none;
+}
+
+/* 矮视口收紧按钮间距，尽量让核心入口与显示调整同屏；仍放不下时由侧栏滚动 */
+@media (max-height: 600px) {
+    .toolbar-container .scrmux-tb-items {
+        gap: 3px;
+    }
 }
 
 .toolbar-container.is-dragging {
@@ -139,6 +166,9 @@ body::before {
 
 .toolbar-container[data-orientation='horizontal'] {
     flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    touch-action: pan-x;
 }
 
 /* 横向吸附时自动旋转收拢/展开箭头 90° */
@@ -161,6 +191,7 @@ body::before {
 
 /* 隐藏其余按钮、分隔线及非背景装饰层（保留 backdrop 以维持主题质感） */
 .toolbar-container.is-minimized .scrmux-tb-items > :not(.scrmux-tb-mini-btn),
+.toolbar-container.is-minimized > #ark-display,
 .toolbar-container.is-minimized > [data-tb-chrome-slot="before"],
 .toolbar-container.is-minimized > [data-tb-chrome-slot="after"] {
     display: none !important;
@@ -174,6 +205,7 @@ body::before {
     flex-direction: inherit;
     align-items: center;
     gap: var(--scrmux-tb-gap);
+    flex-shrink: 0;
 }
 
 .scrmux-tb-btn {
@@ -327,22 +359,43 @@ body::before {
 .scrmux-phone-stretch .scrmux-theme-default-frame-layer { display: none !important; }
 .scrmux-phone-stretch[data-switching] #input-surface { pointer-events: none !important; }
 #ark-display {
-    position: fixed; top: max(6px, env(safe-area-inset-top)); left: max(6px, env(safe-area-inset-left));
-    z-index: 10000; color: white; background: rgb(20 23 27 / 90%); border-radius: 8px;
-    font: 14px/1.45 system-ui, sans-serif; font-variant-numeric: tabular-nums;
-    max-height: calc(100% - 16px); overflow: auto; color-scheme: dark;
+    flex-shrink: 0;
+    color: inherit;
+    font: 13px/1.45 system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    color-scheme: dark;
 }
-#ark-display summary, #ark-display button {
-    display: flex; align-items: center; min-height: 44px; padding: 0 12px; cursor: pointer;
-    font: inherit; color: inherit; background: none; border: 0; list-style: none;
+#ark-display summary {
+    display: flex; align-items: center; justify-content: center;
+    width: var(--scrmux-tb-btn-size, 36px); height: var(--scrmux-tb-btn-size, 36px);
+    border-radius: calc(var(--scrmux-tb-radius, 14px) * 0.65);
+    cursor: pointer; list-style: none; color: var(--scrmux-tb-btn-color, rgba(255, 255, 255, 0.88));
 }
+#ark-display summary svg { width: var(--scrmux-tb-icon-size, 18px); height: var(--scrmux-tb-icon-size, 18px); pointer-events: none; }
 #ark-display summary::-webkit-details-marker { display: none; }
-#ark-display summary:hover, #ark-display button:hover { background: #353940; }
+#ark-display summary:hover { background: var(--scrmux-tb-btn-hover-bg, rgba(255, 255, 255, 0.12)); }
+#ark-display[open] summary { margin-inline: auto; }
+#ark-display button {
+    display: flex; align-items: center; justify-content: center; min-height: 36px; padding: 0 10px; cursor: pointer;
+    font: inherit; color: inherit; background: none; border: 0; border-radius: 10px;
+}
+#ark-display button:hover { background: #353940; }
 #ark-display :focus-visible { outline: 2px solid #9ad6ff; outline-offset: -3px; }
-#ark-display section { width: min(320px, 88vw); padding: 0 12px; box-sizing: border-box; }
-#ark-display label { display: grid; grid-template-columns: auto 1fr 62px; gap: 8px; align-items: center; }
-#ark-display input { width: 100%; margin: 0; height: 44px; accent-color: #9ad6ff; }
-#ark-display output { text-align: right; }
-#ark-display footer { display: flex; align-items: center; justify-content: space-between; }
+#ark-display section { width: min(260px, calc(100vw - 32px)); padding: 0 10px 6px; box-sizing: border-box; }
+/* 顶层 popover：贴靠侧栏外侧显示，不参与侧栏宽度和滚动 */
+#ark-display section:popover-open {
+    position: fixed; inset: auto; margin: 0;
+    width: min(260px, calc(100vw - 16px)); padding: 10px 10px 6px;
+    background: rgba(24, 24, 28, 0.96); border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 12px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5); color: #e4e7eb;
+}
+#ark-display label {
+    display: grid; grid-template-columns: 1fr auto; grid-template-areas: "name output" "slider slider";
+    gap: 2px 8px; align-items: center; padding-top: 4px;
+}
+#ark-display label span { grid-area: name; }
+#ark-display label input { grid-area: slider; width: 100%; margin: 0; height: 40px; accent-color: #9ad6ff; }
+#ark-display label output { grid-area: output; text-align: right; }
+#ark-display footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 #ark-display footer button { color: #9ad6ff; }
 #ark-display [role=alert]:not(:empty) { padding: 8px 0; color: #ffb4aa; }
