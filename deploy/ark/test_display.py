@@ -5,7 +5,7 @@ import struct
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 spec = importlib.util.spec_from_file_location('mpp', Path(__file__).with_name('redroid-mpp.py'))
@@ -14,6 +14,38 @@ spec.loader.exec_module(mpp)
 
 
 class DisplayTest(unittest.TestCase):
+    def test_idle_refresh(self):
+        stop, frame = threading.Event(), Mock()
+        with patch.object(mpp.subprocess, 'Popen') as start, patch.object(mpp.select, 'select') as select:
+            proc = start.return_value.__enter__.return_value
+            select.return_value = ([proc.stdout], [], [])
+            proc.stdout.read.return_value = b'1'
+            # 连续出帧不重绘；两次空闲各补一次，复用同一连接。
+            def waits():
+                yield from (True, True, False, True, False)
+                stop.set()
+                yield False
+            frame.wait.side_effect = waits()
+            mpp.refresh_idle('test', stop, frame)
+            start.assert_called_once()
+            self.assertEqual(frame.clear.call_count, 3)
+            self.assertEqual(proc.stdin.write.call_count, 2)
+            self.assertEqual(proc.stdout.read.call_count, 2)
+            proc.stdin.close.assert_called_once()
+            proc.wait.assert_called_once()
+
+    def test_idle_refresh_timeout(self):
+        frame = Mock()
+        frame.wait.return_value = False
+        with patch.object(mpp.subprocess, 'Popen') as start, patch.object(mpp.select, 'select', return_value=([], [], [])), \
+                patch('builtins.print') as warning:
+            proc = start.return_value.__enter__.return_value
+            proc.wait.side_effect = mpp.subprocess.TimeoutExpired('docker', 1)
+            mpp.refresh_idle('test', threading.Event(), frame)
+            proc.stdin.write.assert_called_once()
+            proc.kill.assert_called_once()
+            self.assertIn('等待重绘确认超时', warning.call_args.args[0])
+
     def test_bounds(self):
         for size in [(2160, 3840), (3840, 2160), (1080, 2320), (200, 200)]:
             self.assertEqual(mpp.checked_size(*size), size)

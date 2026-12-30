@@ -60,7 +60,7 @@ def set_mode(path, size):
 
 
 class Encoder:
-    def __init__(self, library, width, height, stride, fps, bitrate, rotation):
+    def __init__(self, library, width, height, stride, fps, bitrate, rotation, *, web=False):
         m = self.m = c.CDLL(library)
         m.mpp_packet_get_pos.restype = P
         m.mpp_packet_get_length.restype = c.c_size_t
@@ -87,6 +87,9 @@ class Encoder:
                        'rc:fps_out_num': fps, 'rc:fps_in_denom': 1, 'rc:fps_out_denom': 1,
                        'h264:profile': 100, 'h264:level': 52 if width * height > 1920 * 1080 or bitrate > 62500000 else 42,
                        'h264:cabac_en': 1})
+        if web:
+            # 网页只发逐行 I/P 帧，按解码顺序显示。MPP 高 16 位选中约束 4、5，低 16 位启用它们。
+            params.update({'h264:poc_type': 2, 'h264:constraint_set': 0x00300030})
         for key, value in params.items():
             check(m.mpp_enc_cfg_set_s32(cfg, key.encode(), value), f'设置 {key}')
         check(control(self.ctx, 0x320001, cfg), '应用编码参数')
@@ -298,10 +301,41 @@ def run_modes(container, mode_socket, native, current, requested, capture_mode):
             wait_mode(container, native)
 
 
+def refresh_idle(container, stop, frame):
+    # 部分手机解码器要收到下一帧才显示上一帧。复用一次容器连接，不重复发送旧码流。
+    command = 'while read -r tick; do service call SurfaceFlinger 1004 >/dev/null || exit 1; printf 1; done'
+    try:
+        with subprocess.Popen(['docker', 'exec', '-i', container, 'sh', '-c', command],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as proc:
+            try:
+                while not stop.is_set():
+                    if frame.wait(0.08):
+                        frame.clear()
+                        continue
+                    if stop.is_set():
+                        break
+                    proc.stdin.write(b'1\n')
+                    # 每次只允许一个请求在途，避免合成器繁忙时积压重绘。
+                    if not select.select([proc.stdout], [], [], 1)[0]:
+                        raise TimeoutError('等待重绘确认超时')
+                    if proc.stdout.read(1) != b'1':
+                        raise OSError('重绘通道已关闭')
+            finally:
+                proc.stdin.close()
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+    except OSError as exc:
+        if not stop.is_set():
+            print(f'静止画面补帧失败：{exc}，已保留原有关键帧刷新，可重连重试', file=sys.stderr)
+
+
 def capture(container, library, bitrate, display_socket, fps, web, out, geometry):
     encoder = None
     source = geometry[5]
     stop = threading.Event()
+    frame = threading.Event() if web else None
     last_idr = 0
 
     def watch_display():
@@ -318,12 +352,14 @@ def capture(container, library, bitrate, display_socket, fps, web, out, geometry
                 if web and time.monotonic_ns() // 1000 - last_idr >= 1_000_000:
                     break
 
-    with ThreadPoolExecutor(max_workers=1) as worker, socket.socket(socket.AF_UNIX) as hwc:
+    with ThreadPoolExecutor(max_workers=2) as worker, socket.socket(socket.AF_UNIX) as hwc:
         hwc.settimeout(2)
         hwc.connect(display_socket)
         first_deadline = time.monotonic() + 5
         try:
             watcher = worker.submit(watch_display)
+            if web:
+                worker.submit(refresh_idle, container, stop, frame)
             while True:
                 ready, _, _ = select.select([hwc, sys.stdin], [], [], 0.5)
                 if sys.stdin in ready:
@@ -337,6 +373,8 @@ def capture(container, library, bitrate, display_socket, fps, web, out, geometry
                 fields, fd = receive_frame(hwc)
                 pts = time.monotonic_ns() // 1000
                 try:
+                    if web:
+                        frame.set()
                     width, height, fmt, _, stride = fields[6:11]
                     size = os.fstat(fd).st_size
                     # 本帧只读取一次，避免方向更新后编码参数和包头来自两次采样。
@@ -366,7 +404,7 @@ def capture(container, library, bitrate, display_socket, fps, web, out, geometry
                             encoder.close()
                             encoder = None
                         initial = layout
-                        encoder = Encoder(library, width, height, stride, fps, bitrate, (-rotation) % 4)
+                        encoder = Encoder(library, width, height, stride, fps, bitrate, (-rotation) % 4, web=web)
                         print(f'MPP 输入 {width}×{height}，原生直通，目标码率 {bitrate} bps', file=sys.stderr)
                     elif web and pts - last_idr >= 1_000_000:
                         # 安卓不再编码视频，浏览器的重置请求无法触发安卓关键帧。
