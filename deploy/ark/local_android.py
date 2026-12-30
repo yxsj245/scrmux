@@ -8,12 +8,8 @@ import logging
 import os
 from pathlib import Path
 import re
-import runpy
 import subprocess
-import sys
 import tempfile
-import threading
-import time
 
 
 NAME = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,28}[A-Za-z0-9])?-Android([0-9]+)')
@@ -50,7 +46,7 @@ def publish(path: Path, devices: dict[int, str], gid: int | None = None):
             file.unlink(missing_ok=True)
 
 
-def discover(base: Path, registered: dict[int, str]) -> list[dict]:
+def discover(base: Path, registered: dict[int, str], *, internal=False) -> list[dict]:
     # 只读管理脚本的实例配置，既不执行 .env，也不向面板返回配置内容。
     storage = dict(line.split('=', 1) for line in (base / 'storage.env').read_text().splitlines() if '=' in line)
     root = Path(storage.get('DATA_ROOT', ''))
@@ -81,16 +77,21 @@ def discover(base: Path, registered: dict[int, str]) -> list[dict]:
            '{{range index .HostConfig.PortBindings "5555/tcp"}}{{.HostIp}}:{{.HostPort}} {{end}}|'
            '{{.HostConfig.Runtime}}|{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}|'
            '{{range .Mounts}}{{if and (eq .Destination "/vendor/lib64/hw/hwcomposer.redroid.so") (not .RW)}}ro{{end}}{{end}}')
+    if internal:
+        fmt += '|{{.Id}}|{{.State.Pid}}'
     lines = subprocess.check_output(['docker', 'inspect', '--type', 'container', '-f', fmt, *targets],
                                     text=True, timeout=8).splitlines()
     rows = []
     for target, line in zip(targets, lines, strict=True):
-        name, project, service, state, bindings, runtime, data, hwc = line.split('|')
+        name, project, service, state, bindings, runtime, data, hwc, *identity = line.split('|')
         config = configs[target]
         port = int(config['ADB_PORT'])
         if name != '/' + target or project != target.lower() or service != 'android':
             continue
         row = dict(name=target, port=port, state=state, registered=registered.get(port) == target)
+        if internal:
+            cid, pid = identity
+            row.update(cid=cid, pid=int(pid))
         if counts[str(port)] != 1 or (not row['registered'] and (port in registered or target in registered.values())):
             row['reason'] = '端口或名称与其他登记冲突，请核对清单后刷新。'
         elif bindings.split() != [f'127.0.0.1:{port}'] or config.get('ACCESS_POLICY', 'local') != 'local':
@@ -173,20 +174,3 @@ class LocalAndroid:
             await asyncio.wait_for(writer.drain(), 3)
         finally:
             writer.close()
-
-
-if __name__ == '__main__':
-    # 旧巡检入口只在启动时读取一次清单。复用其每实例监控线程，新增时不打断其他设备的计时。
-    bin_dir = Path(sys.argv[1])
-    sys.path.insert(0, str(bin_dir))
-    idle = runpy.run_path(str(bin_dir / 'ark-idle.py'))
-    limit = int(os.environ['IDLE_SECONDS'])
-    if limit <= 0:
-        sys.exit('空闲时长必须为正数，请检查配置后重试。')
-    watched = set()
-    while True:
-        for pair in idle['devices']().items():
-            if pair not in watched:
-                threading.Thread(target=idle['worker'], args=(*pair, limit), daemon=True).start()
-                watched.add(pair)
-        time.sleep(5)

@@ -50,13 +50,34 @@ def physical(size, rotation):
     return size[::-1] if rotation % 2 else size
 
 
-def set_mode(path, size):
+def set_mode(path, size, fps=None):
+    width, height = checked_size(*size)
+    payload, reply = struct.pack('<II', width, height), b'1'
+    if fps is not None:
+        if not 1 <= fps <= 240:
+            raise ValueError('安卓物理刷新率须在 1 至 240 Hz 之间')
+        payload, reply = struct.pack('<III', width | 0x80000000, height, fps), b'2'
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(3)
         sock.connect(path)
-        sock.sendall(struct.pack('<II', *checked_size(*size)))
-        if sock.recv(1) != b'1':
-            raise RuntimeError('合成器拒绝切换物理分辨率')
+        sock.sendall(payload)
+        if sock.recv(1) != reply:
+            raise RuntimeError('合成器拒绝物理模式，请核对动态刷新率组件后重试')
+
+
+def boot_mode(container):
+    props = subprocess.check_output(['docker', 'exec', container, 'getprop'], timeout=5)
+    values = dict(re.findall(rb'(?m)^\[ro.boot.redroid_(width|height|fps)\]: \[(\d+)\]', props))
+    if len(values) != 3 or not 1 <= int(values[b'fps']) <= 240:
+        raise RuntimeError('安卓启动显示参数无效，请核对实例配置后重试')
+    return checked_size(int(values[b'width']), int(values[b'height'])), int(values[b'fps'])
+
+
+def low_mode(boot, preview=False):
+    size, fps = boot
+    edge = min(max(size), 1152 if preview else 960)
+    target = tuple(max(200, round(v * edge / max(size) / 2) * 2) for v in size)
+    return target, min(fps, 10 if preview else 5)
 
 
 class Encoder:
@@ -157,6 +178,15 @@ def receive_frame(hwc):
             os.close(fd)
 
 
+def frame_layout(fields, size):
+    width, height, fmt, _, stride = fields[6:11]
+    if (fields[:3] != (12, 1, 12) or fmt != 1 or not 0 < width <= 4096 or
+            not 0 < height <= 4096 or (width | height) & 1 or stride % 4 or
+            not width * 4 <= stride <= 16384 or stride * height > size or any(fields[11:16])):
+        raise RuntimeError('DMA-BUF 不是有效的线性 RGBA 画面，请检查合成器后重试')
+    return width, height, stride
+
+
 def display_geometry(container, wake=False):
     dump = subprocess.check_output(['docker', 'exec', container, 'dumpsys', 'input'], timeout=3)
     inactive = rb'Viewport INTERNAL: displayId=0, [^\r\n]*isActive=\[0\]'
@@ -192,7 +222,7 @@ def verify_gpu(dump):
         raise RuntimeError('未确认 Mali-G610 硬件渲染，拒绝软件回退')
 
 
-def wait_mode(container, target):
+def wait_mode(container, target, fps=None, *, idle=False):
     deadline = time.monotonic() + 6
     while time.monotonic() < deadline:
         dump = subprocess.check_output(['docker', 'exec', container, 'dumpsys', 'SurfaceFlinger'], timeout=3)
@@ -201,12 +231,19 @@ def wait_mode(container, target):
         mode = (re.search(rb'activeMode=\{[^}]*width=(\d+), height=(\d+)', dump) or
                 re.search(rb'activeMode=\{[^}]*resolution=(\d+)x(\d+),', dump))
         fb = re.search(rb'framebufferSpace=ProjectionSpace[({]bounds *= *Rect\(0, 0, (\d+), (\d+)\)', dump)
-        if mode and fb and all(tuple(map(int, m.groups())) == target for m in (mode, fb)):
+        rate = re.search(rb'activeMode=\{[^}]*?(?:refreshRate|vsyncRate)=([\d.]+)', dump)
+        # 安卓 12 切回高刷时 activeMode 可能先变，实际调度仍停留在旧周期。
+        ideal = re.search(rb'mIdealPeriod=([\d.]+)', dump)
+        if (mode and fb and all(tuple(map(int, m.groups())) == target for m in (mode, fb))
+                and (fps is None or rate and abs(float(rate[1]) - fps) < 0.1
+                     and (not ideal or abs(float(ideal[1]) - 1000 / fps) < 0.1))):
+            if idle:
+                return
             geo = display_geometry(container)
             if geo[1:3] == geo[3:5] == physical(target, geo[0]) and geo[5] == target:
                 return geo
         time.sleep(0.08)
-    raise RuntimeError('物理屏、合成缓冲与触控视口未同步，请检查显示覆盖后重试')
+    raise RuntimeError('物理屏、刷新率、合成缓冲与触控视口未同步，请检查显示覆盖后重试')
 
 
 def read_resize():
@@ -227,24 +264,39 @@ def read_resize():
     return checked_size(*struct.unpack('>II', packet))
 
 
-def stream(container, library, bitrate, lock_path):
+def stream_lock(lock_path):
     # 每个实例锁定自己的合成器，互不影响。
     lock = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    if not stat.S_ISREG(os.fstat(lock).st_mode):
-        raise RuntimeError('实例投屏锁不是常规文件')
     try:
+        if not stat.S_ISREG(os.fstat(lock).st_mode):
+            raise RuntimeError('实例投屏锁不是常规文件')
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lock
+    except BaseException:
+        os.close(lock)
+        raise
+
+
+def stream(container, library, bitrate, lock_path):
+    try:
+        lock = stream_lock(lock_path)
     except BlockingIOError:
-        raise RuntimeError('已有硬编投屏正在运行，请关闭旧窗口') from None
+        raise RuntimeError('已有投屏或正在切换显示模式，请稍后重试') from None
+    try:
+        os.utime(lock)
+        serve(container, library, bitrate)
+    finally:
+        os.close(lock)
+
+
+def serve(container, library, bitrate):
     pid = int(subprocess.check_output(['docker', 'inspect', '-f', '{{.State.Pid}}', container], timeout=5))
     if pid <= 0:
         raise RuntimeError('安卓未运行，请启动实例后重试')
     display_socket = f'/proc/{pid}/root/ipc/hwcomposer.sock'
     if not stat.S_ISSOCK(os.stat(display_socket).st_mode):
         raise RuntimeError('未找到画面采集接口，请核对安卓启动状态和模板')
-    fps = int(subprocess.check_output(['docker', 'exec', container, 'getprop', 'ro.boot.redroid_fps'], timeout=5))
-    if not 1 <= fps <= 240:
-        raise RuntimeError('安卓显示刷新率无效')
+    native, fps = boot_mode(container)
     bitrate = int(bitrate)
     if not 100000 <= bitrate <= 100000000:
         raise ValueError('码率不合法')
@@ -254,34 +306,28 @@ def stream(container, library, bitrate, lock_path):
     out.flush()
     if os.read(0, 1) != b'1':
         return
-    if not web:
-        return capture(container, library, bitrate, display_socket, fps, web, out, display_geometry(container))
     mode_socket = f'/proc/{pid}/root/ipc/hwc-mode.sock'
-    current = display_geometry(container, wake=True)
-    native = checked_size(*physical(current[3:5], current[0]))
+    current = display_geometry(container, wake=web)
     if b'Override size:' in subprocess.check_output(['docker', 'exec', container, 'wm', 'size'], timeout=3):
         raise RuntimeError('存在安卓尺寸覆盖，请先恢复主屏原生尺寸')
-    current = wait_mode(container, native)
-    display = os.environ.get('REDROID_WEB_DISPLAY')
-    requested = checked_size(*map(int, display.split('x'))) if display else current[1:3]
+    display = os.environ.get('REDROID_WEB_DISPLAY') if web else None
+    requested = checked_size(*map(int, display.split('x'))) if display else physical(native, current[0])
     def terminate(*_):
         raise InterruptedError('串流结束或输出超时')
     signal.signal(signal.SIGTERM, terminate)
     signal.signal(signal.SIGALRM, terminate)
     run_modes(container, mode_socket, native, current, requested,
-              lambda geo: capture(container, library, bitrate, display_socket, fps, web, out, geo))
+              lambda geo: capture(container, library, bitrate, display_socket, fps, web, out, geo), fps)
 
 
-def run_modes(container, mode_socket, native, current, requested, capture_mode):
-    changed = False
+def run_modes(container, mode_socket, native, current, requested, capture_mode, fps):
     try:
         while requested:
             # 关闭旧采集连接后再发模式请求，避免 HWC 等待旧帧确认时无法重绘。
             target = physical(requested, current[0])
             for attempt in range(2):
-                changed |= target != native
-                set_mode(mode_socket, target)
-                current = wait_mode(container, target)
+                set_mode(mode_socket, target, fps)
+                current = wait_mode(container, target, fps)
                 # 应用可指定与客户端相反的方向，不再反复切换物理屏追逐逻辑方向。
                 try:
                     requested = capture_mode(current)
@@ -296,9 +342,7 @@ def run_modes(container, mode_socket, native, current, requested, capture_mode):
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        if changed:
-            set_mode(mode_socket, native)
-            wait_mode(container, native)
+        set_mode(mode_socket, *low_mode((native, fps)))
 
 
 def refresh_idle(container, stop, frame):
@@ -333,6 +377,7 @@ def refresh_idle(container, stop, frame):
 
 def capture(container, library, bitrate, display_socket, fps, web, out, geometry):
     encoder = None
+    padding = None
     source = geometry[5]
     stop = threading.Event()
     frame = threading.Event() if web else None
@@ -375,8 +420,8 @@ def capture(container, library, bitrate, display_socket, fps, web, out, geometry
                 try:
                     if web:
                         frame.set()
-                    width, height, fmt, _, stride = fields[6:11]
                     size = os.fstat(fd).st_size
+                    width, height, stride = frame_layout(fields, size)
                     # 本帧只读取一次，避免方向更新后编码参数和包头来自两次采样。
                     snapshot = geometry
                     rotation, logical_width, logical_height, physical_width, physical_height, crop = snapshot
@@ -385,19 +430,25 @@ def capture(container, library, bitrate, display_socket, fps, web, out, geometry
                             continue
                         raise RuntimeError('合成缓冲尺寸意外改变，已暂停采集以免触控错位')
                     video_width, video_height = (height, width) if rotation % 2 else (width, height)
-                    layout = width, height, stride, snapshot
-                    if (fields[:3] != (12, 1, 12) or fmt != 1 or not 0 < width <= 4096 or
-                            not 0 < height <= 4096 or (width | height) & 1 or
-                            not width * 4 <= stride <= 16384 or any(fields[11:16])):
-                        raise RuntimeError('DMA-BUF 格式不支持 MPP 直通，请检查合成器后重试')
+                    needs_padding = stride * aligned_rows(height) > size
+                    layout = width, height, stride, snapshot, needs_padding
                     if (video_width, video_height) != (physical_width, physical_height):
                         if web and encoder is None:
                             continue
                         raise RuntimeError('硬编帧与安卓主屏幕不一致，已停止以免触控错位')
                     if crop != (width, height) or (logical_width, logical_height) != (video_width, video_height):
                         raise RuntimeError('画面与触控不一致，不能使用 CPU 缩放，请恢复原生尺寸')
-                    if stride * aligned_rows(height) > size:
-                        raise InsufficientRows(f'{width}×{height} 缓冲仅容纳 {size // stride} 行，MPP 直通需要 {aligned_rows(height)} 行，请调整窗口尺寸后重试')
+                    # 直通行数不足才使用 RGA，保持原行距及可见尺寸，不映射像素。
+                    if needs_padding:
+                        from rga import Canvas
+                        try:
+                            if padding is None or (padding.stride, padding.height) != (stride, height):
+                                if padding is not None:
+                                    padding.close()
+                                padding = Canvas(stride // 4, height)
+                            padding.blit(fd, width, height, stride, 0, 0, 0, width, height)
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            raise InsufficientRows(f'MPP 直通行数不足且 RGA 补齐失败：{exc}，请调整窗口尺寸后重试') from exc
                     first = encoder is None or initial != layout
                     if first:
                         if encoder is not None:
@@ -405,11 +456,12 @@ def capture(container, library, bitrate, display_socket, fps, web, out, geometry
                             encoder = None
                         initial = layout
                         encoder = Encoder(library, width, height, stride, fps, bitrate, (-rotation) % 4, web=web)
-                        print(f'MPP 输入 {width}×{height}，原生直通，目标码率 {bitrate} bps', file=sys.stderr)
+                        route = 'RGA 行对齐' if needs_padding else '原生直通'
+                        print(f'MPP 输入 {width}×{height}，{route}，目标码率 {bitrate} bps', file=sys.stderr)
                     elif web and pts - last_idr >= 1_000_000:
                         # 安卓不再编码视频，浏览器的重置请求无法触发安卓关键帧。
                         check(encoder.control(encoder.ctx, 0x320009, None), '请求 MPP 关键帧')
-                    data = encoder.encode(fd, size)
+                    data = encoder.encode(padding.fd, padding.size) if needs_padding else encoder.encode(fd, size)
                     if web and b'\0\0\1\x65' in data:
                         last_idr = pts
                 finally:
@@ -424,6 +476,8 @@ def capture(container, library, bitrate, display_socket, fps, web, out, geometry
             hwc.close()
             if encoder:
                 encoder.close()
+            if padding:
+                padding.close()
 
 
 if __name__ == '__main__':

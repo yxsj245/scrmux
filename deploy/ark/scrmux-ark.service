@@ -1,5 +1,5 @@
 [Unit]
-Description=方舟 Scrmux 单服务（面板、ADB、硬编接口、巡检与空闲停机）
+Description=方舟 Scrmux 单服务（面板、ADB、多屏硬编与空闲降载）
 Documentation=file:/opt/scrmux/docs/ark.md
 Wants=network-online.target
 After=network-online.target docker.service
@@ -16,7 +16,6 @@ EnvironmentFile=-/opt/scrmux/ark/display.env
 Environment=HOME=/opt/scrmux
 Environment=PYTHONUNBUFFERED=1
 Environment=ARK_SERVICE_USER=scrmux
-Environment=IDLE_SECONDS=1800
 
 # 显式传入 --socket，避免 EnvironmentFile 中的旧 ARK_VIDEO 覆盖 RuntimeDirectory 路径。
 ExecStartPre=/opt/scrmux/venv/bin/python -EsB /opt/scrmux/ark/supervisor.py --check --socket /run/scrmux-ark/video.sock
@@ -62,6 +61,8 @@ DeviceAllow=/dev/ptmx rw
 DeviceAllow=char-pts rw
 DeviceAllow=char-mpp_service rw
 DeviceAllow=char-dma_heap rw
+# 仅授权实际的 rockchip-rga 节点，不放行其它摄像头和编解码设备。
+DeviceAllow=@RGA_DEVICE@ rw
 
 # 保留现有 LAN、Lucky 和本机回环限制；部署时从现有规则填入 @ALLOW@。
 IPAddressDeny=any

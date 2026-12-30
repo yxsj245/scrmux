@@ -1,4 +1,5 @@
 import importlib.util
+import os
 from pathlib import Path
 import socket
 import struct
@@ -7,6 +8,8 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
+import render
+
 
 spec = importlib.util.spec_from_file_location('mpp', Path(__file__).with_name('redroid-mpp.py'))
 mpp = importlib.util.module_from_spec(spec)
@@ -14,6 +17,46 @@ spec.loader.exec_module(mpp)
 
 
 class DisplayTest(unittest.TestCase):
+    def test_preview_selection(self):
+        self.assertEqual(render.ports_from(b'{"ports":[5557,5556]}'), [5557, 5556])
+        for raw in [b'{}', b'[]', b'{"ports":[1]}', b'{"ports":[1,true]}', b'{"ports":[1,1]}',
+                    b'{"ports":[1,65536]}', b'{"ports":[1,2],"path":"/tmp"}']:
+            with self.assertRaises(ValueError):
+                render.ports_from(raw)
+        self.assertEqual(render.tile(3, 2, 648, 1152), (297, 480, 270, 480))
+        self.assertEqual(render.tile(0, 2, 1152, 648), (0, 159, 288, 162))
+
+    def test_modes_and_buffers(self):
+        props = b'[ro.boot.redroid_width]: [1080]\n[ro.boot.redroid_height]: [1920]\n[ro.boot.redroid_fps]: [60]\n'
+        with patch.object(mpp.subprocess, 'check_output', return_value=props):
+            boot = mpp.boot_mode('test')
+        self.assertEqual(mpp.low_mode(boot), ((540, 960), 5))
+        self.assertEqual(mpp.low_mode(boot, True), ((648, 1152), 10))
+        self.assertEqual(mpp.low_mode(((640, 360), 3)), ((640, 360), 3))
+        fields = (12, 1, 12, 0, 0, 0, 648, 1152, 1, 0, 2688, 0, 0, 0, 0, 0, 0)
+        self.assertEqual(mpp.frame_layout(fields, 2688 * 1152), (648, 1152, 2688))
+        with self.assertRaises(RuntimeError):
+            mpp.frame_layout(fields, 2688 * 1152 - 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = mpp.stream_lock(Path(tmp) / 'lock')
+            try:
+                with self.assertRaises(BlockingIOError):
+                    mpp.stream_lock(Path(tmp) / 'lock')
+            finally:
+                os.close(lock)
+
+    def test_rate_protocol(self):
+        with patch.object(mpp.socket, 'socket') as create:
+            client = create.return_value.__enter__.return_value
+            client.recv.return_value = b'2'
+            mpp.set_mode('test', (540, 960), 5)
+            client.sendall.assert_called_once_with(struct.pack('<III', 0x80000000 | 540, 960, 5))
+            client.recv.return_value = b'1'
+            with self.assertRaises(RuntimeError):
+                mpp.set_mode('test', (540, 960), 5)
+            with self.assertRaises(ValueError):
+                mpp.set_mode('test', (540, 960), 0)
+
     def test_idle_refresh(self):
         stop, frame = threading.Event(), Mock()
         with patch.object(mpp.subprocess, 'Popen') as start, patch.object(mpp.select, 'select') as select:
@@ -99,8 +142,12 @@ class DisplayTest(unittest.TestCase):
         dump = (b'GLES: Mesa, Mali-G610 MC4 (Panfrost)\nactiveMode={id=1, resolution=1080x2320, vsyncRate=60.00 Hz}\n'
                 b'framebufferSpace=ProjectionSpace{bounds=Rect(0, 0, 1080, 2320), content=Rect(0, 0, 1080, 2320)}')
         ready = (0, 1080, 2320, 1080, 2320, (1080, 2320))
+        with patch.object(mpp.subprocess, 'check_output', side_effect=[dump + b'\nmIdealPeriod=200.00',
+                                                                      dump + b'\nmIdealPeriod=16.67']) as query:
+            mpp.wait_mode('test', (1080, 2320), 60, idle=True)
+            self.assertEqual(query.call_count, 2)
         with patch.object(mpp.subprocess, 'check_output', return_value=dump), patch.object(mpp, 'display_geometry', return_value=ready):
-            self.assertEqual(mpp.wait_mode('test', (1080, 2320)), ready)
+            self.assertEqual(mpp.wait_mode('test', (1080, 2320), 60), ready)
 
     def test_game_rotation_and_safe_transpose(self):
         native = (1600, 2560)
@@ -110,21 +157,21 @@ class DisplayTest(unittest.TestCase):
         with patch.object(mpp, 'set_mode') as change, patch.object(mpp.signal, 'signal'), \
                 patch.object(mpp, 'wait_mode', side_effect=[game, start]):
             seen = []
-            mpp.run_modes('test', '/mode', native, start, size, seen.append)
+            mpp.run_modes('test', '/mode', native, start, size, seen.append, 60)
             self.assertEqual(seen, [game])
-            self.assertEqual([c.args[1] for c in change.call_args_list], [size, native])
+            self.assertEqual([c.args[1:] for c in change.call_args_list], [(size, 60), ((600, 960), 5)])
         with patch.object(mpp, 'set_mode') as change, patch.object(mpp.signal, 'signal'), \
                 patch.object(mpp, 'wait_mode', side_effect=[(0, *size[::-1], *size[::-1], size[::-1]), game, start]):
             def capture(geo):
                 if geo[5] != size:
                     raise mpp.InsufficientRows('模拟行数不足')
-            mpp.run_modes('test', '/mode', native, start, size[::-1], capture)
-            self.assertEqual([c.args[1] for c in change.call_args_list], [size[::-1], size, native])
+            mpp.run_modes('test', '/mode', native, start, size[::-1], capture, 60)
+            self.assertEqual([c.args[1] for c in change.call_args_list], [size[::-1], size, (600, 960)])
 
     def test_resize_and_restore(self):
         native = (1600, 2560)
 
-        def geometry(_, size):
+        def geometry(_, size, fps=60):
             return (1, *size[::-1], *size[::-1], size)
 
         for fail in (False, True):
@@ -138,10 +185,11 @@ class DisplayTest(unittest.TestCase):
                     if fail:
                         raise RuntimeError('模拟硬编失败')
 
-                args = ('test', '/mode', native, geometry(None, native), (2400, 1080), capture)
+                args = ('test', '/mode', native, geometry(None, native), (2400, 1080), capture, 60)
                 if fail:
                     with self.assertRaisesRegex(RuntimeError, '模拟硬编失败'):
                         mpp.run_modes(*args)
                 else:
                     mpp.run_modes(*args)
-                self.assertEqual([c.args[1] for c in change.call_args_list], [(1080, 2400), (1080, 2320), native])
+                self.assertEqual([c.args[1:] for c in change.call_args_list],
+                                 [((1080, 2400), 60), ((1080, 2320), 60), ((600, 960), 5)])

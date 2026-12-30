@@ -27,6 +27,7 @@ ADB = Path('/usr/bin/adb')
 FFMPEG = BIN / 'ffmpeg'
 CONNECT = BIN / 'connect.sh'
 VIDEO = BIN / 'video.sh'
+RENDER = Path(__file__).with_name('render.py')
 ROOT_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 CHILD_PATH = '/usr/bin:/bin:/opt/scrmux/ark'
 DEVNULL = asyncio.subprocess.DEVNULL
@@ -63,8 +64,8 @@ def check() -> int:
     manager = Path(os.environ.get('ARK_MANAGER', ''))
     data = Path(os.environ.get('ARK_DATA', ''))
     paths = (
-        PANEL, VIDEO, BIN / 'prepare.sh', CONNECT, BIN / 'devices.py', BIN / 'ark-idle.py',
-        manager, manager.parent / 'stream' / 'redroid-mpp.py',
+        PANEL, VIDEO, BIN / 'prepare.sh', CONNECT, BIN / 'devices.py', RENDER,
+        manager, manager.parent / 'stream' / 'redroid-mpp.py', manager.parent / 'stream' / 'rga.py',
         manager.parent / 'stream' / 'venv' / 'bin' / 'python',
         manager.parent / 'stream' / 'mpp-library', FFMPEG, VENV, Path('/usr/bin/setpriv'),
         Path(os.environ.get('ARK_DEVICES', '')), data,
@@ -74,7 +75,6 @@ def check() -> int:
             errors.append(f'缺少依赖：{path}')
     for name in (
         'ARK_DATA', 'ARK_DEVICES', 'ARK_MANAGER', 'ADB_SERVER_SOCKET',
-        'IDLE_SECONDS',
     ):
         if not os.environ.get(name, '').strip():
             errors.append(f'缺少环境变量 {name}')
@@ -133,7 +133,7 @@ async def reap_video(proc: asyncio.subprocess.Process) -> None:
     video_procs.discard(proc)
 
 
-async def accept_loop(listener: socket.socket) -> None:
+async def accept_loop(listener: socket.socket, mosaic=False) -> None:
     loop = asyncio.get_running_loop()
     while True:
         client, _ = await loop.sock_accept(listener)
@@ -142,8 +142,9 @@ async def accept_loop(listener: socket.socket) -> None:
             client.close()
             log.warning('硬编接口并发连接已达上限 2，拒绝新连接')
             continue
+        command = [str(VENV), '-EsBu', str(RENDER), 'mosaic'] if mosaic else ['/bin/bash', str(VIDEO)]
         proc = await asyncio.create_subprocess_exec(
-            '/bin/bash', str(VIDEO), stdin=client.fileno(), stdout=client.fileno(),
+            *command, stdin=client.fileno(), stdout=client.fileno(),
             stderr=None, env=child_env(str(ROOT), ROOT_PATH) | {'REDROID_WEB_REFRESH': '1'},
             cwd=str(ROOT), start_new_session=True,
         )
@@ -169,6 +170,9 @@ async def connect_loop() -> None:
 
 async def run() -> None:
     listener = bind_socket(SOCKET)
+    mosaic = RUNTIME / 'mosaic.sock'
+    preview = bind_socket(mosaic)
+    os.environ['ARK_MOSAIC'] = str(mosaic)
     local = LocalAndroid(Path(os.environ['ARK_MANAGER']).parent, Path(os.environ['ARK_DEVICES']),
                          RUNTIME / 'devices.list', SERVICE_GID)
     os.environ['ARK_DEVICES'] = os.environ['ARK_LOCAL_DEVICES'] = str(local.runtime)
@@ -181,12 +185,13 @@ async def run() -> None:
         [str(ADB), '-L', f'tcp:{adb_port()}', 'server', 'nodaemon'],
         adb_env(), **ids,
     )
-    idle = await spawn([str(VENV), '-EsBu', str(Path(__file__).with_name('local_android.py')), str(BIN)], child_env(str(ROOT), ROOT_PATH))
+    idle = await spawn([str(VENV), '-EsBu', str(RENDER), 'idle'], child_env(str(ROOT), ROOT_PATH))
     panel = await spawn([str(PANEL)], child_env(os.environ['ARK_DATA'], CHILD_PATH), **ids)
     log.info('已启动面板、ADB、空闲巡检和视频 socket；连接巡检 2 秒后开始')
     tasks = {
         asyncio.create_task(server.serve_forever()),
         asyncio.create_task(accept_loop(listener)),
+        asyncio.create_task(accept_loop(preview, True)),
         asyncio.create_task(connect_loop()),
         asyncio.create_task(watch('adb', adb)),
         asyncio.create_task(watch('idle', idle)),

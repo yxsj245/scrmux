@@ -210,6 +210,7 @@ func (wm *WebMaster) registerAPIRoutes(api *gin.RouterGroup) {
 	}
 	api.GET("/device/local-android", wm.handleLocalAndroidList)
 	api.POST("/device/local-android", wm.handleLocalAndroidAdd)
+	api.POST("/device/local-android/mosaic", wm.handleLocalMosaic)
 
 	serverCfg := api.Group("/config", wm.denyPINLogin())
 	{

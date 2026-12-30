@@ -12,8 +12,10 @@
   import DeviceConfigModal from "../lib/components/DeviceConfigModal.svelte";
   import { configStore } from "../lib/stores/config.svelte";
   import { i18n } from "../lib/stores/i18n.svelte";
+  import LocalAndroidMosaic from "../lib/components/LocalAndroidMosaic.svelte";
 
   let addMenuOpen = $state(false);
+  let mosaicOpen = $state(false);
   let player: HTMLDivElement;
   let streamUrl = $state("");
   let frame = $state<HTMLIFrameElement>();
@@ -171,6 +173,15 @@
     </div>
 
     <div class="header-actions">
+      <button
+        type="button"
+        class="btn-secondary"
+        onclick={() => (mosaicOpen = true)}
+      >
+        <span class="icon" aria-hidden="true">grid_view</span>
+        <span>多屏预览</span>
+      </button>
+
       <button
         type="button"
         class="btn-icon"
@@ -352,6 +363,12 @@
     ? devicesStore.streamingMap.get(configModal.device.device_uuid)?.config
     : {}}
   onClose={() => (configModal = null)}
+/>
+
+<LocalAndroidMosaic
+  open={mosaicOpen}
+  onClose={() => (mosaicOpen = false)}
+  onStream={handleStream}
 />
 
 <!-- 重命名弹窗 -->

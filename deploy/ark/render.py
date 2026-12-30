@@ -1,0 +1,238 @@
+"""受管安卓：空闲只调显示模式；多屏共用一张 RGA 画布和一个 MPP 会话。"""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+import fcntl
+import importlib
+import json
+import math
+import os
+from pathlib import Path
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+from local_android import discover, registry
+
+
+TILE = (288, 480)
+FPS = 10
+FAILURES = (OSError, RuntimeError, ValueError, subprocess.SubprocessError)
+
+
+def ports_from(raw):
+    obj = json.loads(raw)
+    ports = obj.get('ports') if isinstance(obj, dict) else None
+    if (not isinstance(ports, list) or not 2 <= len(ports) <= 16 or set(obj) != {'ports'}
+            or any(type(p) is not int or not 1 <= p <= 65535 for p in ports)
+            or len(set(ports)) != len(ports)):
+        raise ValueError('请选择 2 至 16 台不同的本机安卓后重试')
+    return ports
+
+
+@contextmanager
+def instances(base):
+    with (base / '.manage.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        entries = registry(Path(os.environ['ARK_LOCAL_DEVICES']))
+        # 一次批量核对身份与 PID；绝不把内部标识返回网页，也不按可复用的名字执行命令。
+        yield {row['port']: (row['name'], row['cid'], Path(f"/proc/{row['pid']}/root/ipc"))
+               for row in discover(base, entries, internal=True)
+               if row['registered'] and row['state'] == 'running' and row['pid'] > 0 and not row.get('reason')}
+
+
+def check_display(cid):
+    if b'Override size:' in subprocess.check_output(['docker', 'exec', cid, 'wm', 'size'], timeout=3):
+        raise RuntimeError('存在安卓尺寸覆盖，请恢复原生尺寸后重试')
+    return mpp.boot_mode(cid)
+
+
+def idle(base):
+    # 仅在容器、合成器或采集代次改变时进入安卓；常态不持有任何画面连接。
+    applied = {}
+    while True:
+        try:
+            with instances(base) as devices:
+                for name, cid, ipc in devices.values():
+                    try:
+                        mode = ipc / 'hwc-mode.sock'
+                        lock_path = base / name / '.stream.lock'
+                        key = (cid, mode.stat().st_ino, lock_path.stat().st_mtime_ns if lock_path.exists() else None)
+                        if applied.get(name) == key:
+                            continue
+                        lock = mpp.stream_lock(lock_path)
+                        try:
+                            target = mpp.low_mode(check_display(cid))
+                            mpp.set_mode(str(mode), *target)
+                            mpp.wait_mode(cid, *target, idle=True)
+                            applied[name] = key
+                            print(f'{name} 空闲降载：{target}，不采集、不编码、不停机')
+                        finally:
+                            os.close(lock)
+                    except BlockingIOError:
+                        continue
+                    except FAILURES as exc:
+                        print(f'{name} 空闲降载失败：{exc}，稍后重试', file=sys.stderr)
+                applied = {n: applied[n] for n, _, _ in devices.values() if n in applied}
+        except FAILURES as exc:
+            print(f'空闲巡检失败：{exc}，稍后重试', file=sys.stderr)
+        time.sleep(8)
+
+
+def tile(index, columns, width, height):
+    tw, th = TILE
+    scale = min(tw / width, th / height)
+    w, h = (int(v * scale) & ~1 for v in (width, height))
+    return (index % columns * tw + (tw - w) // 2,
+            index // columns * th + (th - h) // 2, w, h)
+
+
+def restore(mode, boot):
+    try:
+        mpp.set_mode(mode, *mpp.low_mode(boot))
+    except FAILURES as exc:
+        print(f'预览退出降载失败：{exc}，由空闲巡检重试', file=sys.stderr)
+
+
+def prepare(cid, ipc, cleanup):
+    boot = check_display(cid)
+    mpp.display_geometry(cid, wake=True)
+    mode = str(ipc / 'hwc-mode.sock')
+    target = mpp.low_mode(boot, preview=True)
+    cleanup.callback(restore, mode, boot)
+    mpp.set_mode(mode, *target)
+    return mpp.wait_mode(cid, *target)
+
+
+def refresh(cid):
+    subprocess.run(['docker', 'exec', cid, 'service', 'call', 'SurfaceFlinger', '1004'],
+                   check=True, stdout=subprocess.DEVNULL, timeout=4)
+
+
+def compose(client, sources, library):
+    from rga import Canvas
+
+    columns = math.ceil(math.sqrt(len(sources)))
+    width, height = columns * TILE[0], math.ceil(len(sources) / columns) * TILE[1]
+    with ExitStack() as stack:
+        cleanups = [stack.enter_context(ExitStack()) for _ in sources]
+        # 即使某台启动失败，也要等其余模式请求结束再逐台恢复。
+        workers = stack.enter_context(ThreadPoolExecutor(max_workers=4))
+        jobs = [workers.submit(prepare, cid, ipc, cleanup)
+                for (cid, ipc), cleanup in zip(sources, cleanups)]
+        geometry = [job.result() for job in jobs]
+        buffers = stack.enter_context(ExitStack())
+        canvas = buffers.enter_context(Canvas(width, height))
+        encoder = mpp.Encoder(library, width, height, canvas.stride, FPS, 4_000_000, 0, web=True)
+        stack.callback(encoder.close)
+        streams = {}
+        for i, (_, ipc) in enumerate(sources):
+            hwc = stack.enter_context(socket.socket(socket.AF_UNIX))
+            hwc.settimeout(0.6)
+            hwc.connect(str(ipc / 'hwcomposer.sock'))
+            streams[hwc] = i
+        updates = [workers.submit(refresh, cid) for cid, _ in sources]
+        seen = set()
+        now = time.monotonic()
+        deadline, next_check, next_encode = now + 8, now + 2, now
+        first = True
+        while True:
+            ready = select.select([client, *streams], [], [], max(0, next_encode - time.monotonic()))[0]
+            if client in ready:
+                return
+            for hwc in ready:
+                i = streams[hwc]
+                fields, fd = mpp.receive_frame(hwc)
+                try:
+                    w, h, stride = mpp.frame_layout(fields, os.fstat(fd).st_size)
+                    rotation, lw, lh, _, _, expected = geometry[i]
+                    if (w, h) != expected:
+                        if i not in seen:
+                            continue
+                        raise RuntimeError('预览中物理尺寸改变，请关闭后重试')
+                    canvas.blit(fd, w, h, stride, (-rotation) % 4, *tile(i, columns, lw, lh))
+                    seen.add(i)
+                finally:
+                    os.close(fd)
+                    hwc.sendall(b'\1')
+            now = time.monotonic()
+            if now >= next_check and all(job.done() for job in updates):
+                current = [job.result() for job in updates]
+                if current[0] and current != geometry:
+                    if any(a[5] != b[5] for a, b in zip(current, geometry)):
+                        raise RuntimeError('预览视口发生变化，请检查显示设置后重新连接')
+                    # 横竖切换后重建清零的画布，避免边缘残留上一方向的内容。
+                    geometry = current
+                    buffers.close()
+                    canvas = buffers.enter_context(Canvas(width, height))
+                    seen.clear()
+                    deadline = now + 8
+                    updates = [workers.submit(refresh, cid) for cid, _ in sources]
+                else:
+                    updates = [workers.submit(mpp.display_geometry, cid) for cid, _ in sources]
+                next_check = now + 2
+            if now < next_encode:
+                continue
+            next_encode = now + 1 / FPS
+            if len(seen) < len(sources):
+                if now > deadline:
+                    raise RuntimeError('等待安卓预览首帧超时，请检查屏幕状态后重试')
+                continue
+            data = encoder.encode(canvas.fd, canvas.size)
+            if not data or (first and (not data.startswith(b'\0\0\0\1\x67') or b'\0\0\1\x65' not in data)):
+                raise RuntimeError('预览硬编帧不完整，请检查 MPP 后重试')
+            client.sendall(struct.pack('>I', len(data)) + data)
+            first = False
+
+
+def mosaic(base, stream):
+    started = False
+    with socket.socket(fileno=0) as client:
+        client.settimeout(3)
+        try:
+            with client.makefile('rb') as reader:
+                raw = reader.readline(1025)
+            if not raw.endswith(b'\n') or len(raw) > 1024:
+                raise ValueError('预览请求过长或不完整，请重新选择设备')
+            ports = ports_from(raw)
+            with ExitStack() as stack:
+                with instances(base) as devices:
+                    if not all(p in devices for p in ports):
+                        raise ValueError('实例未运行或未通过受管核对，请刷新后重试')
+                    for p in sorted(ports):
+                        lock = mpp.stream_lock(base / devices[p][0] / '.stream.lock')
+                        stack.callback(os.close, lock)
+                        os.utime(lock)
+                    sources = [devices[p][1:] for p in ports]
+                client.sendall(b'OK\n')
+                started = True
+                client.settimeout(0.5)
+                compose(client, sources, (stream / 'mpp-library').read_text().strip())
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except FAILURES as exc:
+            print(f'多屏预览失败：{exc}', file=sys.stderr)
+            if isinstance(exc, BlockingIOError):
+                reason = '实例正在串流或维护，请关闭占用后重试'
+            elif isinstance(exc, (ValueError, RuntimeError)):
+                reason = str(exc).splitlines()[0][:200]
+            else:
+                reason = '预览设备或硬件调用失败，请检查板端日志后重试'
+            client.sendall((b'\0' * 4 if started else b'ERR ') + reason.encode() + b'\n')
+
+
+if __name__ == '__main__':
+    base = Path(os.environ['ARK_MANAGER']).parent
+    stream = base / 'stream'
+    sys.path.insert(0, str(stream))
+    mpp = importlib.import_module('redroid-mpp')
+    if sys.argv[1:] == ['idle']:
+        idle(base)
+    elif sys.argv[1:] == ['mosaic']:
+        def stop(*_):
+            raise SystemExit
+        signal.signal(signal.SIGTERM, stop)
+        mosaic(base, stream)
