@@ -1,4 +1,4 @@
-import type { Device, StreamingStatus } from '../types/device';
+import type { Device, LocalAndroidPowerAction, StreamingStatus } from '../types/device';
 import { authedFetch, extractErrorMessage, readResponseBody } from './http';
 
 export interface LocalAndroid {
@@ -7,6 +7,12 @@ export interface LocalAndroid {
   state: string;
   registered: boolean;
   reason?: string;
+}
+
+export interface LocalAndroidAdbSettings {
+  enabled: boolean;
+  ips: string[];
+  port: number;
 }
 
 const localAndroidPath = '/api/device/local-android';
@@ -31,6 +37,81 @@ export async function addLocalAndroid({ name, port }: LocalAndroid): Promise<str
     throw new Error(extractErrorMessage(body, `添加本机安卓失败（HTTP ${res.status}），请刷新后重试。`));
   }
   return body.json.device_id;
+}
+
+async function postLocalAndroidAction(
+  uuid: string,
+  action: 'power' | 'auto-shutdown',
+  payload: Record<string, unknown>,
+  fallback: string
+): Promise<void> {
+  const res = await authedFetch(`${localAndroidPath}/${encodeURIComponent(uuid)}/${action}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const body = await readResponseBody(res);
+  if (!res.ok) {
+    throw new Error(extractErrorMessage(body, `${fallback}（HTTP ${res.status}），请重试。`));
+  }
+}
+
+export async function setLocalAndroidPowerApi(
+  uuid: string,
+  action: LocalAndroidPowerAction
+): Promise<void> {
+  await postLocalAndroidAction(uuid, 'power', { action }, '切换设备电源失败');
+}
+
+export async function setLocalAndroidAutoShutdownApi(uuid: string, enabled: boolean): Promise<void> {
+  await postLocalAndroidAction(uuid, 'auto-shutdown', { enabled }, '更新自动关机设置失败');
+}
+
+function parseLocalAndroidAdbSettings(
+  json: Record<string, unknown> | null,
+  status: number,
+  failure: string
+): LocalAndroidAdbSettings {
+  if (
+    !json ||
+    typeof json.enabled !== 'boolean' ||
+    !Array.isArray(json.ips) ||
+    typeof json.port !== 'number'
+  ) {
+    throw new Error(`${failure}（HTTP ${status}）：响应格式不正确，请重试。`);
+  }
+  return {
+    enabled: json.enabled,
+    ips: json.ips.map(String),
+    port: json.port,
+  };
+}
+
+export async function fetchLocalAndroidAdbApi(uuid: string): Promise<LocalAndroidAdbSettings> {
+  const res = await authedFetch(`${localAndroidPath}/${encodeURIComponent(uuid)}/adb`, {
+    cache: 'no-store',
+  });
+  const body = await readResponseBody(res);
+  if (!res.ok) {
+    throw new Error(extractErrorMessage(body, `读取 ADB 设置失败（HTTP ${res.status}），请重试。`));
+  }
+  return parseLocalAndroidAdbSettings(body.json, res.status, '读取 ADB 设置失败');
+}
+
+export async function updateLocalAndroidAdbApi(
+  uuid: string,
+  settings: { enabled: boolean; ips: string[] }
+): Promise<LocalAndroidAdbSettings> {
+  const res = await authedFetch(`${localAndroidPath}/${encodeURIComponent(uuid)}/adb`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(settings),
+  });
+  const body = await readResponseBody(res);
+  if (!res.ok) {
+    throw new Error(extractErrorMessage(body, `保存 ADB 设置失败（HTTP ${res.status}），请重试。`));
+  }
+  return parseLocalAndroidAdbSettings(body.json, res.status, '保存 ADB 设置失败');
 }
 
 export async function fetchDeviceList(): Promise<Device[]> {

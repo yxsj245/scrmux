@@ -45,7 +45,8 @@ func (wm *WebMaster) handleLocalMosaic(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !checkLocalMosaicPorts(c, ports) {
+	devices, ok := checkLocalMosaicPorts(c, ports)
+	if !ok {
 		return
 	}
 	socket := os.Getenv("ARK_MOSAIC")
@@ -68,6 +69,11 @@ func (wm *WebMaster) handleLocalMosaic(c *gin.Context) {
 	defer conn.Close()
 	stop := context.AfterFunc(c.Request.Context(), func() { _ = conn.Close() })
 	defer stop()
+	if c.GetString("role") == "viewer" {
+		ctx, cancel := context.WithCancel(c.Request.Context())
+		defer cancel()
+		go watchMosaicAccess(ctx, conn, c.GetString("userid"), devices)
+	}
 
 	if err := conn.SetDeadline(time.Now().Add(localMosaicHandshakeTimeout)); err != nil {
 		localAndroidError(c, http.StatusBadGateway, fmt.Sprintf("设置本机安卓拼屏接口超时失败：%v；请重试", err))
@@ -168,10 +174,10 @@ func parseLocalMosaicPorts(c *gin.Context) ([]int, bool) {
 	return req.Ports, true
 }
 
-func checkLocalMosaicPorts(c *gin.Context, ports []int) bool {
+func checkLocalMosaicPorts(c *gin.Context, ports []int) ([]string, bool) {
 	if os.Getenv("ARK_LOCAL_DEVICES") == "" {
 		localAndroidError(c, http.StatusBadGateway, "未配置本机安卓受管清单，请检查面板的 ARK_LOCAL_DEVICES 环境变量")
-		return false
+		return nil, false
 	}
 	managed := make(map[int]bool)
 	for _, address := range scrcpy.ArkManagedDevices() {
@@ -185,35 +191,65 @@ func checkLocalMosaicPorts(c *gin.Context, ports []int) bool {
 	}
 	if consts.DB == nil {
 		localAndroidError(c, http.StatusInternalServerError, "读取设备数据库失败，请检查面板数据库后重试")
-		return false
+		return nil, false
 	}
 	records, err := db.QueryAllDevices(consts.DB)
 	if err != nil {
 		localAndroidError(c, http.StatusInternalServerError, "读取设备数据库失败，请检查面板数据库后重试")
-		return false
+		return nil, false
 	}
-	registered := make(map[int]bool)
+	registered := make(map[int]string)
+	var allowed map[string]bool
+	viewer := c.GetString("role") == "viewer"
+	if viewer {
+		allowed, err = assignedDevices(c.Request.Context(), c.GetString("userid"))
+		if err != nil {
+			userManagementError(c, "核对拼屏设备授权", err)
+			return nil, false
+		}
+	}
 	for _, record := range records {
-		if record.DeviceType != consts.DEVICE_TYPE_ANDROID {
+		if record.DeviceType != consts.DEVICE_TYPE_ANDROID || (viewer && !allowed[record.DeviceUUID]) {
 			continue
 		}
 		for _, port := range ports {
 			if record.DeviceID == fmt.Sprintf("127.0.0.1:%d", port) {
-				registered[port] = true
+				registered[port] = record.DeviceUUID
 			}
 		}
 	}
+	devices := make([]string, 0, len(ports))
 	for _, port := range ports {
 		if !managed[port] {
 			localAndroidError(c, http.StatusForbidden, fmt.Sprintf("本机安卓端口 %d 未在受管清单中，请先在面板添加本机安卓后重试", port))
-			return false
+			return nil, false
 		}
-		if !registered[port] {
+		if registered[port] == "" {
 			localAndroidError(c, http.StatusForbidden, fmt.Sprintf("本机安卓端口 %d 尚未在面板登记或没有访问权限，请先在面板添加并确认设备后再试", port))
-			return false
+			return nil, false
+		}
+		devices = append(devices, registered[port])
+	}
+	return devices, true
+}
+
+func watchMosaicAccess(ctx context.Context, conn net.Conn, userID string, devices []string) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			allowed, err := assignedDevices(ctx, userID)
+			for _, uuid := range devices {
+				if err != nil || !allowed[uuid] {
+					_ = conn.Close()
+					return
+				}
+			}
 		}
 	}
-	return true
 }
 
 func flushLocalMosaic(c *gin.Context, rc *http.ResponseController, data []byte) error {

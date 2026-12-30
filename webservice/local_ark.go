@@ -22,9 +22,10 @@ import (
 )
 
 const (
-	localAndroidTimeout  = 20 * time.Second
-	localAndroidMaxReply = 1 << 20
-	localAndroidMaxBody  = 4 << 10
+	localAndroidTimeout      = 20 * time.Second
+	localAndroidPowerTimeout = 120 * time.Second
+	localAndroidMaxReply     = 1 << 20
+	localAndroidMaxBody      = 4 << 10
 )
 
 var (
@@ -37,17 +38,20 @@ var (
 )
 
 type localAndroidDevice struct {
-	Name       string `json:"name"`
-	Port       int    `json:"port"`
-	State      string `json:"state"`
-	Reason     string `json:"reason,omitempty"`
-	Registered bool   `json:"registered"`
+	Name         string `json:"name"`
+	Port         int    `json:"port"`
+	State        string `json:"state"`
+	Reason       string `json:"reason,omitempty"`
+	Registered   bool   `json:"registered"`
+	AutoShutdown bool   `json:"auto_shutdown"`
 }
 
 type localAndroidRequest struct {
-	Action string `json:"action"`
-	Name   string `json:"name,omitempty"`
-	Port   int    `json:"port,omitempty"`
+	Action       string `json:"action"`
+	Name         string `json:"name,omitempty"`
+	Port         int    `json:"port,omitempty"`
+	Power        string `json:"power,omitempty"`
+	AutoShutdown *bool  `json:"auto_shutdown,omitempty"`
 }
 
 type localAndroidListReply struct {
@@ -60,14 +64,23 @@ type localAndroidAddReply struct {
 	Error  string              `json:"error"`
 }
 
-// localAndroidExchange 通过受管 Unix socket 收发单行 JSON，读写均受 20 秒超时
-// 与 1MiB 回包上限约束。
+type localAndroidOKReply struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error"`
+}
+
 func localAndroidExchange(ctx context.Context, request, reply any) error {
+	return localAndroidExchangeTimeout(ctx, request, reply, localAndroidTimeout)
+}
+
+// localAndroidExchangeTimeout 通过受管 Unix socket 收发单行 JSON，读写均受给定超时
+// 与 1MiB 回包上限约束。
+func localAndroidExchangeTimeout(ctx context.Context, request, reply any, timeout time.Duration) error {
 	socket := os.Getenv("ARK_LOCAL_ANDROID")
 	if socket == "" {
 		return errLocalAndroidNotSet
 	}
-	ctx, cancel := context.WithTimeout(ctx, localAndroidTimeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	conn, err := localAndroidDial(ctx, socket)
 	if err != nil {
@@ -76,7 +89,7 @@ func localAndroidExchange(ctx context.Context, request, reply any) error {
 	defer conn.Close()
 	deadline, ok := ctx.Deadline()
 	if !ok {
-		deadline = time.Now().Add(localAndroidTimeout)
+		deadline = time.Now().Add(timeout)
 	}
 	if err := conn.SetDeadline(deadline); err != nil {
 		return fmt.Errorf("设置本机安卓管理接口超时失败：%v；请重试", err)
@@ -121,6 +134,21 @@ func (wm *WebMaster) localAndroidGuard(c *gin.Context) bool {
 	return true
 }
 
+func decodeLocalAndroidBody(c *gin.Context, value any, message string) bool {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, localAndroidMaxBody)
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(value); err != nil {
+		localAndroidError(c, http.StatusBadRequest, message)
+		return false
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		localAndroidError(c, http.StatusBadRequest, message)
+		return false
+	}
+	return true
+}
+
 // GET /api/device/local-android
 func (wm *WebMaster) handleLocalAndroidList(c *gin.Context) {
 	if !wm.localAndroidGuard(c) {
@@ -151,15 +179,7 @@ func (wm *WebMaster) handleLocalAndroidAdd(c *gin.Context) {
 		Name string `json:"name"`
 		Port int    `json:"port"`
 	}
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, localAndroidMaxBody)
-	decoder := json.NewDecoder(c.Request.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&req); err != nil {
-		localAndroidError(c, http.StatusBadRequest, "请求格式无效，请只提交设备名称和端口")
-		return
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		localAndroidError(c, http.StatusBadRequest, "请求格式无效，请只提交设备名称和端口")
+	if !decodeLocalAndroidBody(c, &req, "请求格式无效，请只提交设备名称和端口") {
 		return
 	}
 	if !localAndroidNamePattern.MatchString(req.Name) {

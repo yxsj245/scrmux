@@ -110,15 +110,15 @@ func (s *Service) SetupAdmin(username, password string) error {
 	return tx.Commit()
 }
 
-// Login 验证密码并签发 Admin JWT
+// Login 验证密码并按账户角色签发令牌。
 func (s *Service) Login(username, password string) (string, error) {
-	var hash string
+	var hash, role string
 	var id int
 	var version int64
-	err := consts.DB.QueryRow(`SELECT u.password_hash, u.id, COALESCE(v.version, 0)
+	err := consts.DB.QueryRow(`SELECT u.password_hash, u.id, u.role, COALESCE(v.version, 0)
 		FROM users u JOIN user_security s ON s.user_id = u.id
 		LEFT JOIN auth_token_versions v ON v.user_id = u.id
-		WHERE u.username = ? AND u.role = 'admin' AND s.password_enabled = 1`, username).Scan(&hash, &id, &version)
+		WHERE u.username = ? AND u.role IN ('admin', 'viewer') AND s.password_enabled = 1`, username).Scan(&hash, &id, &role, &version)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", ErrInvalidCredentials
@@ -131,7 +131,7 @@ func (s *Service) Login(username, password string) (string, error) {
 		}
 		return "", err
 	}
-	return s.signJWT(id, "admin", username, "password", version, 7*24*time.Hour)
+	return s.signJWT(id, role, username, "password", version, 7*24*time.Hour)
 }
 
 func (s *Service) LoginWithPasskey(id int, username string) (string, error) {

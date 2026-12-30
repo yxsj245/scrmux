@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"regexp"
 	"scrmux/consts"
 	"scrmux/nexus"
 	"scrmux/sdriver/scrcpy"
@@ -53,6 +54,7 @@ func (wm *WebMaster) handleScreenWS(c *gin.Context) {
 		conn.WriteJSON(map[string]any{"status": "error", "message": "Unauthorized"})
 		return
 	}
+	role := c.GetString("role")
 	session_uuid := c.Query("transport_for")
 	if session_uuid != "" {
 		log.Println("Establishing transport connection for session UUID:", session_uuid)
@@ -85,6 +87,10 @@ func (wm *WebMaster) handleScreenWS(c *gin.Context) {
 			return
 		}
 	}
+	conn.SetReadLimit(256 << 10)
+	if err := conn.SetReadDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		return
+	}
 	connectionConfig := nexus.ConnectionConfig{WSConn: conn}
 	err = conn.ReadJSON(&connectionConfig)
 	if err != nil {
@@ -98,6 +104,10 @@ func (wm *WebMaster) handleScreenWS(c *gin.Context) {
 		conn.WriteJSON(map[string]any{"status": "error", "message": "Remote UUID is required"})
 		return
 	}
+	if allowed, err := deviceAccess(c.Request.Context(), role, userID.(string), remoteUUID); err != nil || !allowed {
+		conn.WriteJSON(gin.H{"status": "error", "message": "无法访问设备，请核对设备分配后重试"})
+		return
+	}
 
 	var defaultPermission nexus.Permission = 0b110
 
@@ -107,6 +117,12 @@ func (wm *WebMaster) handleScreenWS(c *gin.Context) {
 		conn.WriteJSON(map[string]any{"status": "error", "message": err.Error()})
 		return
 	}
+	bound := false
+	defer func() {
+		if !bound {
+			wm.Nexus.CloseViewSession(viewSession.SessionID)
+		}
+	}()
 
 	err = viewSession.ConnectToNexus(wm.Nexus, connectionConfig, conn)
 	if err != nil {
@@ -134,17 +150,26 @@ func (wm *WebMaster) handleScreenWS(c *gin.Context) {
 		conn.WriteJSON(map[string]any{"status": "error", "message": err.Error()})
 		return
 	}
+	if err := conn.SetReadDeadline(time.Time{}); err != nil {
+		return
+	}
+	conn.SetReadLimit(0)
+	if role == "viewer" {
+		remoteConfig = viewerStreamConfig(remoteConfig)
+		if allowed, err := deviceAccess(c.Request.Context(), role, userID.(string), remoteUUID); err != nil || !allowed {
+			conn.WriteJSON(gin.H{"status": "error", "message": "设备授权已撤销，请刷新列表"})
+			return
+		}
+	}
 	// Connect to the remote device using the provided remote UUID
 	isFirst, err := wm.Nexus.ConnectToRemote(remoteUUID, remoteConfig)
 	if err != nil {
 		log.Println("Failed to connect to remote device:", err)
 		conn.WriteJSON(map[string]any{"status": "error", "message": err.Error()})
-		wm.Nexus.CloseViewSession(viewSession.SessionID)
 		return
 	}
-	if isFirst {
-		permission := nexus.Permission(0b111)
-		viewSession.UpdatePermission(permission)
+	if isFirst && role == "admin" {
+		viewSession.UpdatePermission(defaultPermission | nexus.PERMISSION_ADVANCED)
 	}
 	capabilities := wm.Nexus.GetRemoteCapabilities(remoteUUID)
 	media_meta := wm.Nexus.GetRemoteMediaMeta(remoteUUID)
@@ -155,13 +180,58 @@ func (wm *WebMaster) handleScreenWS(c *gin.Context) {
 	if err != nil {
 		log.Println("Failed to bind view session to remote:", err)
 		conn.WriteJSON(map[string]any{"status": "error", "message": err.Error()})
-		wm.Nexus.CloseViewSession(viewSession.SessionID)
 		return
 	}
+	if role == "viewer" {
+		if allowed, err := deviceAccess(c.Request.Context(), role, userID.(string), remoteUUID); err != nil || !allowed {
+			return
+		}
+	}
+	bound = true
 	if connectionConfig.Protocol == consts.PROTOCOL_TYPE_WEBRTC {
 		viewSession.WriteSignal("complete", "WebRTC 连接已建立")
 	}
 	viewSession.PushingAVM() // 启动独立协程处理视频/音频缓存队列，避免阻塞 pumpRemote
+}
+
+var (
+	streamDimension = regexp.MustCompile(`^[1-9][0-9]{1,3}x[1-9][0-9]{1,3}$`)
+	streamNumber    = regexp.MustCompile(`^[0-9]{1,3}$`)
+	streamBitrate   = regexp.MustCompile(`^[0-9]{1,6}(\.[0-9]{1,2})?[kKmM]?$`)
+)
+
+// 普通用户只能调整媒体参数；设备地址、凭据和宿主硬件路径由服务端决定。
+func viewerStreamConfig(config nexus.RemoteConfig) nexus.RemoteConfig {
+	filtered := make(nexus.RemoteConfig)
+	for key, value := range config {
+		ok := false
+		switch key {
+		case "audio", "video", "control", "intra_refresh", "new_display", "sops", "host_audio":
+			ok = value == "true" || value == "false"
+		case "video_codec":
+			ok = value == "h264" || value == "h265" || value == "av1"
+		case "audio_codec":
+			ok = value == "opus"
+		case "video_quality":
+			ok = value == "720p" || value == "1080p" || value == "1440p" || value == "2160p"
+		case "frame_rate", "max_fps":
+			ok = streamNumber.MatchString(value)
+		case "resolution", "new_display_resolution":
+			ok = streamDimension.MatchString(value)
+		case "video_bit_rate":
+			ok = streamBitrate.MatchString(value)
+		case "backend":
+			ok = value == "sway" || value == "wayland" || value == "xorg" || value == "xvfb"
+		case "device_type":
+			ok = value == "Switch 1/2" || value == "PC" || value == "View Only"
+		case "audio_source":
+			ok = value == "none" || value == "usb" || value == "bluetooth"
+		}
+		if ok {
+			filtered[key] = value
+		}
+	}
+	return filtered
 }
 
 // func (wm *WebMaster) removeScreenSession(deviceIdentifier string) {

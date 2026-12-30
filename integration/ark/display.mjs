@@ -53,6 +53,7 @@ async function setupConsoleRoutes(page, origin) {
         }
         if (url.origin !== origin) return route.abort();
         const path = url.pathname;
+        if (path === '/api/console/bootstrap') return route.fulfill({ json: { role: 'admin', login_method: 'password' } });
         if (path === '/api/device/list') return route.fulfill({ json: { devices: [{
             ark_adaptive: true, device_id: 'test', device_uuid: 'test', device_type: 'android', device_availability: 'online',
         }] } });

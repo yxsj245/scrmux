@@ -12,6 +12,7 @@
   import DeviceConfigModal from "../lib/components/DeviceConfigModal.svelte";
   import { configStore } from "../lib/stores/config.svelte";
   import { i18n } from "../lib/stores/i18n.svelte";
+  import { app } from "../lib/stores/app.svelte";
   import LocalAndroidMosaic from "../lib/components/LocalAndroidMosaic.svelte";
 
   let addMenuOpen = $state(false);
@@ -150,6 +151,7 @@
   }
 
   function openAddWizard(kind: AddDeviceKind) {
+    if (!app.isAdmin) return;
     addMenuOpen = false;
     wizardKind = kind;
   }
@@ -192,73 +194,75 @@
         <span class={["icon", { spin: devicesStore.loading }]}>refresh</span>
       </button>
 
-      <div class="add-wrap" bind:this={addMenuWrap}>
-        <button
-          type="button"
-          class="btn-primary"
-          aria-expanded={addMenuOpen}
-          onclick={() => (addMenuOpen = !addMenuOpen)}
-        >
-          <span class="icon">add</span>
-          <span>{i18n.t("devices.add_btn")}</span>
-          <span class="icon chevron">expand_more</span>
-        </button>
+      {#if app.isAdmin}
+        <div class="add-wrap" bind:this={addMenuWrap}>
+          <button
+            type="button"
+            class="btn-primary"
+            aria-expanded={addMenuOpen}
+            onclick={() => (addMenuOpen = !addMenuOpen)}
+          >
+            <span class="icon">add</span>
+            <span>{i18n.t("devices.add_btn")}</span>
+            <span class="icon chevron">expand_more</span>
+          </button>
 
-        {#if addMenuOpen}
-          <div class="add-menu" role="menu">
-            <button type="button" role="menuitem" onclick={() => openAddWizard("local-android")}>
-              <span class="icon" aria-hidden="true">android</span>
-              <div>
-                <div class="m-title">添加本机安卓</div>
-                <div class="m-desc">选择服务器上的 reDroid 容器</div>
-              </div>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              onclick={() => openAddWizard("android")}
-            >
-              <span class="icon">phonelink</span>
-              <div>
-                <div class="m-title">
-                  {i18n.t("devices.add_android_title")}
+          {#if addMenuOpen}
+            <div class="add-menu" role="menu">
+              <button type="button" role="menuitem" onclick={() => openAddWizard("local-android")}>
+                <span class="icon" aria-hidden="true">android</span>
+                <div>
+                  <div class="m-title">添加本机安卓</div>
+                  <div class="m-desc">选择服务器上的 reDroid 容器</div>
                 </div>
-                <div class="m-desc">
-                  {i18n.t("devices.add_android_desc")}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onclick={() => openAddWizard("android")}
+              >
+                <span class="icon">phonelink</span>
+                <div>
+                  <div class="m-title">
+                    {i18n.t("devices.add_android_title")}
+                  </div>
+                  <div class="m-desc">
+                    {i18n.t("devices.add_android_desc")}
+                  </div>
                 </div>
-              </div>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              onclick={() => openAddWizard("gamestream")}
-            >
-              <span class="icon">sports_esports</span>
-              <div>
-                <div class="m-title">
-                  {i18n.t("devices.add_gamestream_title")}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onclick={() => openAddWizard("gamestream")}
+              >
+                <span class="icon">sports_esports</span>
+                <div>
+                  <div class="m-title">
+                    {i18n.t("devices.add_gamestream_title")}
+                  </div>
+                  <div class="m-desc">
+                    {i18n.t("devices.add_gamestream_desc")}
+                  </div>
                 </div>
-                <div class="m-desc">
-                  {i18n.t("devices.add_gamestream_desc")}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onclick={() => openAddWizard("vnc")}
+              >
+                <span class="icon">desktop_windows</span>
+                <div>
+                  <div class="m-title">{i18n.t("devices.add_vnc_title")}</div>
+                  <div class="m-desc">
+                    {i18n.t("devices.add_vnc_desc")}
+                  </div>
                 </div>
-              </div>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              onclick={() => openAddWizard("vnc")}
-            >
-              <span class="icon">desktop_windows</span>
-              <div>
-                <div class="m-title">{i18n.t("devices.add_vnc_title")}</div>
-                <div class="m-desc">
-                  {i18n.t("devices.add_vnc_desc")}
-                </div>
-              </div>
-            </button>
-          </div>
-        {/if}
-      </div>
+              </button>
+            </div>
+          {/if}
+        </div>
+      {/if}
     </div>
   </header>
 
@@ -344,6 +348,15 @@
           onRename={openRename}
           onToggleIgnore={(d) => devicesStore.toggleIgnore(d.device_uuid)}
           onRemove={(d) => (removeTarget = d)}
+          canManage={app.isAdmin}
+          canAutoShutdown={app.canManageUsers}
+          powerBusy={devicesStore.powerBusyIds.has(device.device_uuid)}
+          autoShutdownBusy={devicesStore.autoShutdownBusyIds.has(device.device_uuid)}
+          onPower={(d, action) => {
+            void devicesStore.setLocalAndroidPower(d.device_uuid, action);
+          }}
+          onAutoShutdown={(d, enabled) =>
+            devicesStore.setLocalAndroidAutoShutdown(d.device_uuid, enabled)}
         />
       {/each}
     </div>
@@ -363,6 +376,7 @@
     ? devicesStore.streamingMap.get(configModal.device.device_uuid)?.config
     : {}}
   onClose={() => (configModal = null)}
+  canManageAdb={app.canManageUsers}
 />
 
 <LocalAndroidMosaic

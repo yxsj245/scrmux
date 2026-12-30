@@ -4,6 +4,7 @@
   import { listLocalAndroid, type LocalAndroid } from '../api/devices';
   import { authedFetch, extractErrorMessage, readResponseBody } from '../api/http';
   import { devicesStore } from '../stores/devices.svelte';
+  import { app } from '../stores/app.svelte';
   import type { Device } from '../types/device';
 
   const MOSAIC_PATH = '/api/device/local-android/mosaic';
@@ -48,6 +49,26 @@
   let switching = false;
 
   const eligible = $derived.by<Eligible[]>(() => {
+    if (!app.isAdmin) {
+      if (!devicesStore.devices.length) return [];
+      return devicesStore.devices.flatMap((device) => {
+        if (device.device_type !== 'android' || !device.ark_adaptive) return [];
+        if (device.local_android_state !== 'running') return [];
+        if (devicesStore.ignoredIds.has(device.device_uuid)) return [];
+        const port = Number(device.device_port);
+        if (!Number.isInteger(port) || port <= 0) return [];
+        return [{
+          row: {
+            name: device.device_display_name || device.device_id || device.device_uuid,
+            port,
+            state: device.local_android_state,
+            registered: true,
+          },
+          device,
+        }];
+      });
+    }
+
     const available = new Map<string, Device>();
     for (const device of devicesStore.devices) {
       if (device.device_type !== 'android' || !device.ark_adaptive || !device.device_id) continue;
@@ -80,16 +101,26 @@
     rows = [];
     selected = [];
     try {
-      const [local] = await Promise.all([listLocalAndroid(), devicesStore.refresh(true)]);
-      if (sequence !== loadSequence) return;
-      if (devicesStore.error) {
-        pickerError = `读取设备列表失败：${devicesStore.error}。请关闭后重试。`;
-        return;
+      if (app.isAdmin) {
+        const [local] = await Promise.all([listLocalAndroid(), devicesStore.refresh(true)]);
+        if (sequence !== loadSequence) return;
+        if (devicesStore.error) {
+          pickerError = `读取设备列表失败：${devicesStore.error}。请关闭后重试。`;
+          return;
+        }
+        rows = local;
+      } else {
+        await devicesStore.refresh(true);
+        if (sequence !== loadSequence) return;
+        if (devicesStore.error) {
+          pickerError = `读取设备列表失败：${devicesStore.error}。请关闭后重试。`;
+          return;
+        }
+        rows = [];
       }
-      rows = local;
     } catch (err) {
       if (sequence !== loadSequence) return;
-      pickerError = `读取本机安卓失败：${message(err)}。请关闭后重试。`;
+      pickerError = `${app.isAdmin ? '读取本机安卓失败' : '读取设备列表失败'}：${message(err)}。请关闭后重试。`;
     } finally {
       if (sequence === loadSequence) loading = false;
     }

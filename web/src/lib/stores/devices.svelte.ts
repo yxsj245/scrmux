@@ -1,13 +1,16 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-import type { Device, DeviceFilter, StreamingStatus } from '../types/device';
+import type { Device, DeviceFilter, LocalAndroidPowerAction, StreamingStatus } from '../types/device';
 import {
   fetchDeviceList,
   fetchStreamingStatus,
   removeDeviceApi,
   renameDeviceApi,
+  setLocalAndroidAutoShutdownApi,
+  setLocalAndroidPowerApi,
 } from '../api/devices';
 import { toast } from './toast.svelte';
 import { i18n } from './i18n.svelte';
+import { applyAutoShutdown } from '../utils/localAndroidPower';
 
 const POLL_INTERVAL_MS = 3000;
 const IGNORED_STORAGE_KEY = 'scrmux_ignored_devices';
@@ -53,6 +56,8 @@ function createDevicesStore() {
   const streamingMap = new SvelteMap<string, StreamingStatus>();
   const ignoredIds = new SvelteSet<string>(loadIgnoredSet());
   const removingIds = new SvelteSet<string>();
+  const powerBusyIds = new SvelteSet<string>();
+  const autoShutdownBusyIds = new SvelteSet<string>();
 
   let generation = 0;
   let pollingBusy = false;
@@ -173,6 +178,47 @@ function createDevicesStore() {
     toast.show(i18n.t('devices.rename_updated'), 'success');
   }
 
+  async function setLocalAndroidPower(uuid: string, action: LocalAndroidPowerAction) {
+    if (!uuid || powerBusyIds.has(uuid)) return;
+    powerBusyIds.add(uuid);
+    try {
+      await setLocalAndroidPowerApi(uuid, action);
+      await refresh(true);
+      toast.show(
+        i18n.t(action === 'start' ? 'devices.power_started' : 'devices.power_stopped'),
+        'success'
+      );
+    } catch (err) {
+      const prefix = i18n.t(action === 'start' ? 'devices.power_start_failed' : 'devices.power_stop_failed');
+      toast.show(`${prefix}：${err instanceof Error ? err.message : i18n.t('common.network_error')}`, 'error');
+    } finally {
+      powerBusyIds.delete(uuid);
+    }
+  }
+
+  async function setLocalAndroidAutoShutdown(uuid: string, enabled: boolean): Promise<boolean> {
+    if (!uuid || autoShutdownBusyIds.has(uuid)) return false;
+    autoShutdownBusyIds.add(uuid);
+    try {
+      await setLocalAndroidAutoShutdownApi(uuid, enabled);
+      devices = applyAutoShutdown(devices, uuid, enabled);
+      await refresh(true);
+      toast.show(
+        i18n.t(enabled ? 'devices.auto_shutdown_enabled' : 'devices.auto_shutdown_disabled'),
+        'success'
+      );
+      return true;
+    } catch (err) {
+      toast.show(
+        `${i18n.t('devices.auto_shutdown_failed')}：${err instanceof Error ? err.message : i18n.t('common.network_error')}`,
+        'error'
+      );
+      return false;
+    } finally {
+      autoShutdownBusyIds.delete(uuid);
+    }
+  }
+
   const ignoredCount = $derived(
     devices.filter((d) => ignoredIds.has(d.device_uuid)).length
   );
@@ -204,11 +250,15 @@ function createDevicesStore() {
     streamingMap,
     ignoredIds,
     removingIds,
+    powerBusyIds,
+    autoShutdownBusyIds,
     refresh,
     startPolling,
     toggleIgnore,
     removeDevice,
     renameDevice,
+    setLocalAndroidPower,
+    setLocalAndroidAutoShutdown,
   };
 }
 

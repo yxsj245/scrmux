@@ -13,7 +13,11 @@ export interface Device {
   device_pairing?: string;
   device_streaming?: boolean;
   device_stream_config?: Record<string, string>;
+  local_android_state?: 'running' | 'exited' | 'created';
+  auto_shutdown?: boolean;
 }
+
+export type LocalAndroidPowerAction = 'start' | 'stop';
 
 export interface StreamingStatus {
   streaming: boolean;

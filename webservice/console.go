@@ -21,7 +21,8 @@ func (wm *WebMaster) handleConsoleBootstrap(c *gin.Context) {
 		"build_time":   consts.BUILD_TIME,
 		"is_demo":      consts.DEMO_MODE,
 		"login_method": loginMethod,
-		"mcp_enabled":  !wm.configStore.Get().DisableMCP && !consts.DEMO_MODE,
+		"role":         c.GetString("role"),
+		"mcp_enabled":  c.GetString("role") == "admin" && !wm.configStore.Get().DisableMCP && !consts.DEMO_MODE,
 	})
 }
 

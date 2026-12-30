@@ -13,6 +13,23 @@ export interface AccountInfo {
   passkeys: PasskeyItem[];
 }
 
+export interface ManagedUser {
+  id: number;
+  username: string;
+  device_uuids: string[];
+}
+
+function parseManagedUser(value: unknown): ManagedUser | null {
+  if (!value || typeof value !== 'object') return null;
+  const user = value as Record<string, unknown>;
+  if (typeof user.id !== 'number' || typeof user.username !== 'string') return null;
+  return {
+    id: user.id,
+    username: user.username,
+    device_uuids: Array.isArray(user.device_uuids) ? user.device_uuids.map(String) : [],
+  };
+}
+
 export async function fetchAccountApi(): Promise<AccountInfo> {
   const res = await authedFetch('/api/account');
   const body = await readResponseBody(res);
@@ -63,5 +80,58 @@ export async function deletePasskeyApi(id: string): Promise<void> {
   const body = await readResponseBody(res);
   if (!res.ok) {
     throw new Error(extractErrorMessage(body, `Delete Passkey failed (HTTP ${res.status})`));
+  }
+}
+
+export async function fetchUsersApi(): Promise<ManagedUser[]> {
+  const res = await authedFetch('/api/users', { cache: 'no-store' });
+  const body = await readResponseBody(res);
+  if (!res.ok || !Array.isArray(body.json?.users)) {
+    throw new Error(extractErrorMessage(body, `读取用户列表失败（HTTP ${res.status}），请重试。`));
+  }
+  const users: ManagedUser[] = [];
+  for (const item of body.json.users) {
+    const user = parseManagedUser(item);
+    if (!user) {
+      throw new Error(`读取用户列表失败（HTTP ${res.status}）：响应格式不正确，请重试。`);
+    }
+    users.push(user);
+  }
+  return users;
+}
+
+export async function createUserApi(username: string, password: string): Promise<ManagedUser> {
+  const res = await authedFetch('/api/users', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+  const body = await readResponseBody(res);
+  const user = res.ok ? parseManagedUser(body.json) : null;
+  if (!user) {
+    throw new Error(extractErrorMessage(body, `创建用户失败（HTTP ${res.status}），请重试。`));
+  }
+  return user;
+}
+
+export async function updateUserDevicesApi(id: number, deviceUuids: string[]): Promise<void> {
+  const res = await authedFetch(`/api/users/${encodeURIComponent(id)}/devices`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ device_uuids: deviceUuids }),
+  });
+  const body = await readResponseBody(res);
+  if (!res.ok) {
+    throw new Error(extractErrorMessage(body, `保存设备分配失败（HTTP ${res.status}），请重试。`));
+  }
+}
+
+export async function deleteUserApi(id: number): Promise<void> {
+  const res = await authedFetch(`/api/users/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  const body = await readResponseBody(res);
+  if (!res.ok) {
+    throw new Error(extractErrorMessage(body, `删除用户失败（HTTP ${res.status}），请重试。`));
   }
 }

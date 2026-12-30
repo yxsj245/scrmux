@@ -20,6 +20,7 @@ export interface BootstrapInfo {
   is_demo: boolean;
   login_method: string;
   mcp_enabled: boolean;
+  role: 'admin' | 'viewer';
 }
 
 const CONSOLE_BASE = '/console';
@@ -33,6 +34,7 @@ const CONSOLE_ROUTES: ConsoleRoute[] = [
   '/settings/server',
   '/about',
 ];
+const ADMIN_ROUTES: ConsoleRoute[] = ['/store', '/settings/stream', '/settings/server'];
 
 function parseRoute(pathname: string): Route {
   const clean = pathname.replace(/\/+$/, '') || '/';
@@ -56,6 +58,7 @@ function createAppState() {
     is_demo: false,
     login_method: '',
     mcp_enabled: false,
+    role: 'viewer',
   });
 
   const isAuthPage = $derived(AUTH_ROUTES.includes(route as AuthRoute));
@@ -77,6 +80,7 @@ function createAppState() {
   }
 
   function navigate(next: ConsoleRoute) {
+    if (bootstrap.role !== 'admin' && ADMIN_ROUTES.includes(next)) return;
     if (route !== next) {
       route = next;
       window.history.pushState(null, '', `${CONSOLE_BASE}${next}`);
@@ -87,7 +91,13 @@ function createAppState() {
   async function init() {
     applyTheme(theme);
     window.addEventListener('popstate', () => {
-      route = parseRoute(window.location.pathname);
+      const next = parseRoute(window.location.pathname);
+      if (bootstrap.role !== 'admin' && ADMIN_ROUTES.includes(next as ConsoleRoute)) {
+        route = '/devices';
+        window.history.replaceState(null, '', `${CONSOLE_BASE}/devices`);
+      } else {
+        route = next;
+      }
     });
 
     if (AUTH_ROUTES.includes(route as AuthRoute)) {
@@ -99,6 +109,10 @@ function createAppState() {
       const res = await authedFetch('/api/console/bootstrap');
       if (res.ok) {
         bootstrap = await res.json();
+        if (bootstrap.role !== 'admin' && ADMIN_ROUTES.includes(route as ConsoleRoute)) {
+          route = '/devices';
+          window.history.replaceState(null, '', `${CONSOLE_BASE}/devices`);
+        }
       }
       ready = true;
     } catch (err) {
@@ -119,8 +133,14 @@ function createAppState() {
     get mobileMenuOpen() { return mobileMenuOpen; },
     set mobileMenuOpen(v: boolean) { mobileMenuOpen = v; },
     get bootstrap() { return bootstrap; },
+    get isAdmin() {
+      return bootstrap.role === 'admin';
+    },
     get canManageAccount() {
       return !bootstrap.is_demo && bootstrap.login_method !== 'pin';
+    },
+    get canManageUsers() {
+      return bootstrap.role === 'admin' && !bootstrap.is_demo && bootstrap.login_method !== 'pin';
     },
     setTheme,
     navigate,

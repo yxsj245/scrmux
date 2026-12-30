@@ -35,13 +35,15 @@
       <span>{i18n.t("nav.devices")}</span>
     </button>
 
-    <button
-      class={["nav-item", { active: app.route === "/store" }]}
-      onclick={() => go("/store")}
-    >
-      <span class="icon">extension</span>
-      <span>{i18n.t("nav.store")}</span>
-    </button>
+    {#if app.isAdmin}
+      <button
+        class={["nav-item", { active: app.route === "/store" }]}
+        onclick={() => go("/store")}
+      >
+        <span class="icon">extension</span>
+        <span>{i18n.t("nav.store")}</span>
+      </button>
+    {/if}
 
     <div class="nav-group">
       <button
@@ -63,12 +65,14 @@
           >
             {i18n.t("nav.settings_general")}
           </button>
-          <button
-            class={["sub-item", { active: app.route === "/settings/stream" }]}
-            onclick={() => go("/settings/stream")}
-          >
-            {i18n.t("nav.settings_stream")}
-          </button>
+          {#if app.isAdmin}
+            <button
+              class={["sub-item", { active: app.route === "/settings/stream" }]}
+              onclick={() => go("/settings/stream")}
+            >
+              {i18n.t("nav.settings_stream")}
+            </button>
+          {/if}
           {#if app.canManageAccount}
             <button
               class={[
@@ -79,13 +83,15 @@
             >
               {i18n.t("nav.settings_account")}
             </button>
-            <button
-              type="button"
-              class={["sub-item", { active: app.route === "/settings/server" }]}
-              onclick={() => go("/settings/server")}
-            >
-              {i18n.t("nav.settings_server")}
-            </button>
+            {#if app.isAdmin}
+              <button
+                type="button"
+                class={["sub-item", { active: app.route === "/settings/server" }]}
+                onclick={() => go("/settings/server")}
+              >
+                {i18n.t("nav.settings_server")}
+              </button>
+            {/if}
           {/if}
         </div>
       {/if}

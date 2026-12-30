@@ -64,7 +64,7 @@
     let systemInfoError = $state("");
 
     async function loadSystemInfo() {
-        if (loadingSystemInfo) return;
+        if (loadingSystemInfo || !app.isAdmin) return;
         loadingSystemInfo = true;
         systemInfoError = "";
         try {
@@ -84,7 +84,7 @@
     }
 
     onMount(() => {
-        void loadSystemInfo();
+        if (app.isAdmin) void loadSystemInfo();
     });
 
     function statusIcon(status: CheckStatus): string {
@@ -380,7 +380,7 @@
     </div>
 
     <!-- 1.5 运行环境与硬件诊断 -->
-    {#if !systemInfo?.disabled}
+    {#if app.isAdmin && !systemInfo?.disabled}
         <div class="card">
             <div class="row">
                 <div>

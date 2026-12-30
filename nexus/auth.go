@@ -2,6 +2,21 @@ package nexus
 
 import "log"
 
+// CloseUserStreams 在授权变更后关闭失去权限的串流。
+func (n *Nexus) CloseUserStreams(userID string, keep map[string]bool) {
+	n.RLock()
+	var ids []string
+	for id, uuid := range n.sessionToRemote {
+		if session := n.sessions[id]; session != nil && session.UserID == userID && !keep[uuid] {
+			ids = append(ids, id)
+		}
+	}
+	n.RUnlock()
+	for _, id := range ids {
+		n.CloseViewSession(id)
+	}
+}
+
 func (n *Nexus) SessionExists(sessionID string) bool {
 	n.RLock()
 	defer n.RUnlock()
@@ -12,8 +27,8 @@ func (n *Nexus) SessionExists(sessionID string) bool {
 // 如果存在master session，返回设备是否正在串流。如果存在master session，同时返回master session的串流配置
 func (n *Nexus) GetStreamingConfigByRemoteUUID(remoteUUID string) (bool, RemoteConfig) {
 	n.RLock()
+	defer n.RUnlock()
 	b, exists := n.bindings[remoteUUID]
-	n.RUnlock()
 	if !exists || b == nil {
 		return false, RemoteConfig{}
 	}

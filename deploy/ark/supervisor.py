@@ -173,6 +173,7 @@ async def run() -> None:
     mosaic = RUNTIME / 'mosaic.sock'
     preview = bind_socket(mosaic)
     os.environ['ARK_MOSAIC'] = str(mosaic)
+    os.environ['ARK_VIDEO'] = str(SOCKET)
     local = LocalAndroid(Path(os.environ['ARK_MANAGER']).parent, Path(os.environ['ARK_DEVICES']),
                          RUNTIME / 'devices.list', SERVICE_GID)
     os.environ['ARK_DEVICES'] = os.environ['ARK_LOCAL_DEVICES'] = str(local.runtime)

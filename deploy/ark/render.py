@@ -1,4 +1,4 @@
-"""受管安卓：空闲只调显示模式；多屏共用一张 RGA 画布和一个 MPP 会话。"""
+"""受管安卓：空闲降载与按设备关机；多屏共用一张 RGA 画布和一个 MPP 会话。"""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import fcntl
@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 
-from local_android import discover, registry
+from local_android import auto_shutdown, discover, idle_seconds, registry
 
 
 TILE = (288, 480)
@@ -53,6 +53,12 @@ def check_display(cid):
 def idle(base):
     # 仅在容器、合成器或采集代次改变时进入安卓；常态不持有任何画面连接。
     applied = {}
+    seen = {}
+    try:
+        limit = idle_seconds()
+    except ValueError as exc:
+        limit = None
+        print(f'自动关机已禁用：{exc}', file=sys.stderr)
     while True:
         try:
             with instances(base) as devices:
@@ -69,14 +75,20 @@ def idle(base):
                             mpp.set_mode(str(mode), *target)
                             mpp.wait_mode(cid, *target, idle=True, mode_socket=str(mode))
                             applied[name] = key
-                            print(f'{name} 空闲降载：{target}，不采集、不编码、不停机')
+                            print(f'{name} 空闲降载：{target}，不采集、不编码')
                         finally:
                             os.close(lock)
                     except BlockingIOError:
                         continue
                     except FAILURES as exc:
                         print(f'{name} 空闲降载失败：{exc}，稍后重试', file=sys.stderr)
+                if limit is not None:
+                    try:
+                        auto_shutdown(base, [(n, cid) for n, cid, _ in devices.values()], seen, limit)
+                    except FAILURES as exc:
+                        print(f'自动关机检查失败：{exc}，稍后重试', file=sys.stderr)
                 applied = {n: applied[n] for n, _, _ in devices.values() if n in applied}
+                seen = {n: seen[n] for n, _, _ in devices.values() if n in seen}
         except FAILURES as exc:
             print(f'空闲巡检失败：{exc}，稍后重试', file=sys.stderr)
         time.sleep(8)

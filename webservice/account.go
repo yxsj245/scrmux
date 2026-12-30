@@ -96,17 +96,13 @@ func (wm *WebMaster) denyPINLogin() gin.HandlerFunc {
 }
 
 func (wm *WebMaster) handleAccount(c *gin.Context) {
-	u, err := accountUserByName("")
-	if err != nil {
-		accountError(c, err)
-		return
-	}
+	id := c.GetString("userid")
 	var enabled bool
-	if err := consts.DB.QueryRow("SELECT password_enabled FROM user_security WHERE user_id = ?", u.id).Scan(&enabled); err != nil {
+	if err := consts.DB.QueryRow("SELECT password_enabled FROM user_security WHERE user_id = ?", id).Scan(&enabled); err != nil {
 		accountError(c, err)
 		return
 	}
-	rows, err := consts.DB.Query("SELECT id, name, rp_id, created_at FROM passkeys WHERE user_id = ? ORDER BY created_at, rowid", u.id)
+	rows, err := consts.DB.Query("SELECT id, name, rp_id, created_at FROM passkeys WHERE user_id = ? ORDER BY created_at, rowid", id)
 	if err != nil {
 		accountError(c, err)
 		return
@@ -127,7 +123,7 @@ func (wm *WebMaster) handleAccount(c *gin.Context) {
 		accountError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"username": u.name, "password_enabled": enabled, "passkeys": keys})
+	c.JSON(http.StatusOK, gin.H{"username": c.GetString("username"), "password_enabled": enabled, "passkeys": keys})
 }
 
 func (wm *WebMaster) handleAccountPassword(c *gin.Context) {
@@ -149,17 +145,15 @@ func (wm *WebMaster) handleAccountPassword(c *gin.Context) {
 	}
 	wm.authMu.Lock()
 	defer wm.authMu.Unlock()
-	u, err := accountUserByName("")
-	if err == nil {
-		var current string
-		err = consts.DB.QueryRow("SELECT password_hash FROM users WHERE id = ?", u.id).Scan(&current)
-		if err == nil && bcrypt.CompareHashAndPassword([]byte(current), []byte(req.CurrentPassword)) != nil {
-			c.JSON(http.StatusForbidden, gin.H{"error": "Current password is incorrect"})
-			return
-		}
+	id := c.GetString("userid")
+	var current string
+	err = consts.DB.QueryRow("SELECT password_hash FROM users WHERE id = ?", id).Scan(&current)
+	if err == nil && bcrypt.CompareHashAndPassword([]byte(current), []byte(req.CurrentPassword)) != nil {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Current password is incorrect"})
+		return
 	}
 	if err == nil {
-		_, err = consts.DB.Exec("UPDATE users SET password_hash = ? WHERE id = ?", string(hash), u.id)
+		_, err = consts.DB.Exec("UPDATE users SET password_hash = ? WHERE id = ?", string(hash), id)
 	}
 	if err != nil {
 		accountError(c, err)

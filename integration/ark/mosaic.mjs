@@ -194,6 +194,7 @@ async function setupRoutes(page, origin) {
         const url = new URL(req.url());
         if (url.origin !== origin) return route.abort();
         const path = url.pathname;
+        if (path === '/api/console/bootstrap') return route.fulfill({ json: { role: 'admin', login_method: 'password' } });
         if (path === '/api/device/list') return route.fulfill({ json: { devices } });
         if (path === '/api/device/local-android' && req.method() === 'GET') return route.fulfill({ json: { devices: rows } });
         if (path === '/api/device/local-android/mosaic') return route.fulfill({ status: 500, json: { error: '测试未拦截多屏请求' } });

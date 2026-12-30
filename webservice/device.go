@@ -30,12 +30,11 @@ type deviceView struct {
 	DeviceStreaming    bool   `json:"device_streaming"`
 	DeviceStreamConfig any    `json:"device_stream_config,omitempty"` // 新增
 	DeviceConnectionIP string `json:"device_connection_ip,omitempty"`
+	LocalAndroidState  string `json:"local_android_state,omitempty"`
+	AutoShutdown       *bool  `json:"auto_shutdown,omitempty"`
 }
 
 func (wm *WebMaster) handleListDevices(c *gin.Context) {
-	wm.devicesDiscoveredMu.Lock()
-	defer wm.devicesDiscoveredMu.Unlock()
-
 	if consts.DEMO_MODE {
 		demoDevice := demo.GetDemoDevice()
 		exist, _ := db.DeviceExistsByUUID(consts.DB, demoDevice.GetDeviceUUID())
@@ -93,11 +92,18 @@ func (wm *WebMaster) handleListDevices(c *gin.Context) {
 	}
 	for i := range discovered {
 		normalizeDeviceAddress(&discovered[i])
-		if err := wm.registerDevice(discovered[i]); err != nil {
-			log.Printf("[device-list] Failed to register device: %v", err)
-			c.JSON(500, gin.H{"error": "Internal server error"})
-			return
+	}
+	if c.GetString("role") == "admin" {
+		wm.devicesDiscoveredMu.Lock()
+		for _, found := range discovered {
+			if err := wm.registerDevice(found); err != nil {
+				wm.devicesDiscoveredMu.Unlock()
+				log.Printf("[device-list] Failed to register device: %v", err)
+				c.JSON(500, gin.H{"error": "Internal server error"})
+				return
+			}
 		}
+		wm.devicesDiscoveredMu.Unlock()
 	}
 	records, err := db.QueryAllDevices(consts.DB)
 	if err != nil {
@@ -105,17 +111,47 @@ func (wm *WebMaster) handleListDevices(c *gin.Context) {
 		c.JSON(500, gin.H{"error": "Internal server error"})
 		return
 	}
+	if c.GetString("role") == "viewer" {
+		allowed, err := assignedDevices(c.Request.Context(), c.GetString("userid"))
+		if err != nil {
+			userManagementError(c, "读取授权设备", err)
+			return
+		}
+		filtered := records[:0]
+		for _, record := range records {
+			if allowed[record.DeviceUUID] {
+				filtered = append(filtered, record)
+			}
+		}
+		records = filtered
+	}
 	views := buildDeviceViews(records, discovered, adbStates, androidErr, linuxErr, rockchipErr, vncErr)
 	if err := updateGameStreamStatuses(c.Request.Context(), views); err != nil {
 		log.Printf("[device-list] GameStream status check interrupted: %v", err)
 		return
 	}
+	var local map[string]localAndroidDevice
 	for i := range views {
 		views[i].ArkAdaptive = views[i].DeviceType == consts.DEVICE_TYPE_ANDROID && scrcpy.ArkAdaptive(views[i].DeviceID)
+		if views[i].ArkAdaptive && local == nil {
+			local = make(map[string]localAndroidDevice)
+			var reply localAndroidListReply
+			if localAndroidExchange(c.Request.Context(), localAndroidRequest{Action: "list"}, &reply) == nil && reply.Error == "" {
+				for _, device := range reply.Devices {
+					if device.Registered && device.Reason == "" {
+						local[fmt.Sprintf("127.0.0.1:%d", device.Port)] = device
+					}
+				}
+			}
+		}
+		if device, ok := local[views[i].DeviceID]; views[i].ArkAdaptive && ok {
+			views[i].LocalAndroidState = device.State
+			views[i].AutoShutdown = &device.AutoShutdown
+		}
 		streaming, cfg := wm.Nexus.GetStreamingConfigByRemoteUUID(views[i].DeviceUUID)
 		views[i].DeviceStreaming = streaming
 		if streaming {
-			views[i].DeviceStreamConfig = cfg
+			views[i].DeviceStreamConfig = publicStreamConfig(cfg)
 		}
 	}
 	c.JSON(200, gin.H{"devices": views})
@@ -304,6 +340,7 @@ func (wm *WebMaster) handleRemoveDevice(c *gin.Context) {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
+	wm.stopLocalADB(deviceUUID)
 	c.JSON(200, gin.H{"status": "removed"})
 }
 

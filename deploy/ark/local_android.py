@@ -3,17 +3,162 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+import fcntl
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import socket
+import stat
 import subprocess
+import sys
 import tempfile
+import time
 
 
 NAME = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,28}[A-Za-z0-9])?-Android([0-9]+)')
 PORT = re.compile(r'[1-9][0-9]{0,4}')
+DEFAULT_IDLE_SECONDS = 1800
+AUTO_FILE = '.scrmux-auto-shutdown.json'
+
+
+def idle_seconds() -> int:
+    raw = os.environ.get('IDLE_SECONDS', '').strip()
+    if not raw:
+        return DEFAULT_IDLE_SECONDS
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError('IDLE_SECONDS 不是整数，请修正管理配置后重试。') from None
+    if value <= 0:
+        raise ValueError('IDLE_SECONDS 必须为正数，请修正管理配置后重试。')
+    return value
+
+
+def read_auto(base: Path) -> dict[str, bool]:
+    path = base / AUTO_FILE
+    if not path.exists():
+        return {}
+    try:
+        values = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError('自动关机配置读取失败，请检查管理目录后重试。') from exc
+    if not isinstance(values, dict) or any(
+            not isinstance(name, str) or not NAME.fullmatch(name) or type(enabled) is not bool
+            for name, enabled in values.items()):
+        raise ValueError('自动关机配置格式无效，请核对管理目录后重试。')
+    return values
+
+
+def write_auto(base: Path, values: dict[str, bool]):
+    path = base / AUTO_FILE
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode='w', delete=False) as tmp:
+        file = Path(tmp.name)
+        try:
+            json.dump(values, tmp, ensure_ascii=False, sort_keys=True)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp.close()
+            file.replace(path)
+        finally:
+            file.unlink(missing_ok=True)
+
+
+def stream_lock(path: Path):
+    # 与采集和资源维护共用同一锁文件，活跃采集时不能取得排他锁。
+    lock = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(lock).st_mode):
+            raise RuntimeError('实例投屏锁不是常规文件')
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lock
+    except BaseException:
+        os.close(lock)
+        raise
+
+
+def container_state(cid: str) -> str:
+    try:
+        value = subprocess.check_output(
+            ['docker', 'inspect', '--type', 'container', '-f', '{{.Id}}|{{.State.Status}}', cid],
+            text=True, timeout=5).strip()
+    except subprocess.SubprocessError:
+        raise ValueError('实例身份或状态已变化，请刷新列表后重试。') from None
+    actual, _, state = value.partition('|')
+    if actual != cid or state not in ('running', 'exited', 'created'):
+        raise ValueError('实例身份或状态已变化，请刷新列表后重试。')
+    return state
+
+
+def stop_container(cid: str):
+    # 与存储管理发布停机使用相同的 60 秒宽限，避免强杀游戏写入或数据落盘。
+    result = subprocess.run(['docker', 'stop', '--time', '60', cid], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, text=True, timeout=90)
+    if result.returncode:
+        raise ValueError('停止实例失败，请检查 Docker 和实例状态后重试。')
+
+
+def start_prepared(port: int, cid: str):
+    # 复用面板按需开机的受保护入口，由 video.sh/prepare.sh 做运行时、磁盘和初始化检查。
+    path = os.environ.get('ARK_VIDEO', '')
+    if not path:
+        raise ValueError('未配置硬编接口，无法启动实例，请检查服务配置后重试。')
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(75)
+            client.connect(path)
+            client.sendall(f'prepare {port}\n'.encode())
+            with client.makefile('rb') as reader:
+                reply = reader.readline(32)
+    except OSError:
+        raise ValueError('启动实例失败或超时，请查看按需开机日志后重试。') from None
+    if reply != b'ready\n':
+        raise ValueError('实例开机或安卓连接检查失败，请查看按需开机日志后重试。')
+    if container_state(cid) != 'running':
+        raise ValueError('实例未处于运行状态，请查看按需开机日志后重试。')
+    return {'ok': True}
+
+
+def auto_shutdown(base: Path, devices, seen: dict[str, float], limit: int, now: float | None = None):
+    # 先取得排他锁再检查，活跃采集或维护期间绝不关机。
+    if now is None:
+        now = time.time()
+    auto = read_auto(base)
+    path = os.environ.get('ARK_LOCAL_DEVICES', '')
+    if not path:
+        raise ValueError('未配置本机设备清单，无法检查自动关机，请检查服务配置后重试。')
+    registered = set(registry(Path(path)).values())
+    stopped = []
+    for name, cid in devices:
+        lock_path = base / name / '.stream.lock'
+        try:
+            lock = stream_lock(lock_path)
+        except BlockingIOError:
+            seen[name] = now
+            continue
+        except (OSError, RuntimeError) as exc:
+            print(f'{name} 自动关机无法取得采集锁：{exc}，稍后重试', file=sys.stderr)
+            continue
+        try:
+            # 首次观察到运行实例（含刚按需开机）先给完整空闲窗口，避免拿旧锁时间立即关机。
+            if name not in seen:
+                seen[name] = now
+            if not auto.get(name) or name not in registered:
+                continue
+            last = max(seen[name], lock_path.stat().st_mtime)
+            seen[name] = last
+            if now - last < limit or container_state(cid) != 'running' or not read_auto(base).get(name):
+                continue
+            stop_container(cid)
+            seen.pop(name, None)
+            stopped.append(name)
+            print(f'{name} 空闲已超过 {limit} 秒，已自动关机', file=sys.stderr)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(f'{name} 自动关机失败：{exc}，稍后重试', file=sys.stderr)
+        finally:
+            os.close(lock)
+    return stopped
 
 
 def registry(path: Path) -> dict[int, str]:
@@ -114,6 +259,7 @@ class LocalAndroid:
         self.runtime = runtime
         self.gid = gid
         self.busy = asyncio.Lock()
+        self.config_busy = asyncio.Lock()
         publish(runtime, self.read(), gid)
 
     def read(self):
@@ -128,42 +274,109 @@ class LocalAndroid:
         return devices
 
     def request(self, message):
-        import fcntl
-
-        if not isinstance(message, dict) or message.get('action') not in ('list', 'add'):
+        action = message.get('action') if isinstance(message, dict) else None
+        if action not in ('list', 'add', 'power', 'auto_shutdown'):
             raise ValueError('不支持的本机设备请求，请刷新后重试。')
+        pending_start = None
         # 与管理菜单互斥。提交时重新获取配置和容器身份，不信任列表快照。
         with (self.base / '.manage.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             devices = self.read()
             if registry(self.runtime) != devices:
                 publish(self.runtime, devices, self.gid)
-            rows = discover(self.base, devices)
-            if message['action'] == 'list':
+            rows = discover(self.base, devices, internal=action == 'power')
+            if action == 'list':
+                auto = read_auto(self.base)
+                for row in rows:
+                    row['auto_shutdown'] = auto.get(row['name'], False)
                 return {'devices': rows}
             port = message.get('port')
-            for row in rows:
-                if type(port) is not int or row['port'] != port or row['name'] != message.get('name'):
-                    continue
+            if action == 'auto_shutdown':
+                enabled = message.get('auto_shutdown')
+                if type(port) is not int or not 1 <= port <= 65535 or type(enabled) is not bool:
+                    raise ValueError('请求无效，请刷新后重试。')
+                name = devices.get(port)
+                row = next((r for r in rows if r['port'] == port and r['name'] == name), None)
+                if row is None or not row['registered']:
+                    raise ValueError('实例未登记，请刷新列表后重试。')
+                if enabled and row.get('reason'):
+                    raise ValueError(row['reason'])
+                auto = read_auto(self.base)
+                if enabled:
+                    auto[name] = True
+                else:
+                    auto.pop(name, None)
+                write_auto(self.base, auto)
+                return {'ok': True, 'auto_shutdown': enabled}
+            if action == 'power':
+                mode = message.get('power')
+                if type(port) is not int or not 1 <= port <= 65535 or mode not in ('start', 'stop'):
+                    raise ValueError('请求无效，请刷新后重试。')
+                name = devices.get(port)
+                row = next((r for r in rows if r['port'] == port and r['name'] == name), None)
+                if row is None or not row['registered']:
+                    raise ValueError('实例未登记，请刷新列表后重试。')
                 if row.get('reason'):
                     raise ValueError(row['reason'])
-                if not row['registered']:
-                    extra = registry(self.extra) if self.extra.exists() else {}
-                    devices[port] = extra[port] = row['name']
-                    publish(self.extra, extra)
-                publish(self.runtime, devices, self.gid)
-                row['registered'] = True
-                return {'device': row}
-            raise ValueError('实例不存在或端口已变更，请刷新列表后重新选择。')
+                if (mode == 'stop' and row['state'] != 'running') or (
+                        mode == 'start' and row['state'] not in ('created', 'exited')):
+                    raise ValueError('实例未运行，请刷新后重试。' if mode == 'stop' else '实例已在运行，请刷新后重试。')
+                if mode == 'start' and read_auto(self.base).get(name):
+                    raise ValueError('该设备已开启自动关机，请先关闭自动关机后再手动开机。')
+                cid = row.get('cid')
+                if not isinstance(cid, str) or not cid:
+                    raise ValueError('实例身份核对失败，请刷新后重试。')
+                lock_path = self.base / name / '.stream.lock'
+                try:
+                    stream = stream_lock(lock_path)
+                except BlockingIOError:
+                    raise ValueError('实例正在串流或维护，请先退出串流后重试。') from None
+                try:
+                    if mode == 'start':
+                        if read_auto(self.base).get(name):
+                            raise ValueError('该设备已开启自动关机，请先关闭自动关机后再手动开机。')
+                        # 只刷新空闲计时，随后释放采集锁，避免受保护的按需开机入口自锁。
+                        os.utime(lock_path)
+                        pending_start = (port, cid)
+                    else:
+                        if container_state(cid) != row['state']:
+                            raise ValueError('实例状态或身份已变化，请刷新后重试。')
+                        stop_container(cid)
+                        return {'ok': True}
+                finally:
+                    os.close(stream)
+            if action == 'add':
+                for row in rows:
+                    if type(port) is not int or row['port'] != port or row['name'] != message.get('name'):
+                        continue
+                    if row.get('reason'):
+                        raise ValueError(row['reason'])
+                    if not row['registered']:
+                        extra = registry(self.extra) if self.extra.exists() else {}
+                        devices[port] = extra[port] = row['name']
+                        publish(self.extra, extra)
+                    publish(self.runtime, devices, self.gid)
+                    row['registered'] = True
+                    row['auto_shutdown'] = read_auto(self.base).get(row['name'], False)
+                    return {'device': row}
+                raise ValueError('实例不存在或端口已变更，请刷新列表后重新选择。')
+        if pending_start is not None:
+            # 管理锁和采集锁均已释放，交由现有受保护按需开机入口执行。
+            return start_prepared(*pending_start)
+        raise ValueError('不支持的本机设备请求，请刷新后重试。')
 
     async def handle(self, reader, writer):
         try:
             try:
                 raw = await asyncio.wait_for(reader.readline(), 3)
-                if self.busy.locked():
+                message = json.loads(raw)
+                # 自动关机开关只读写小配置，不应被长时间的电源或视频操作阻塞。
+                config_only = isinstance(message, dict) and message.get('action') == 'auto_shutdown'
+                if self.busy.locked() and not config_only:
                     raise ValueError('正在核对其他实例，请稍后重试。')
-                async with self.busy:
-                    result = await asyncio.to_thread(self.request, json.loads(raw))
+                lock = self.config_busy if config_only else self.busy
+                async with lock:
+                    result = await asyncio.to_thread(self.request, message)
             except BlockingIOError:
                 result = {'error': '管理脚本正在操作实例，请稍后重试。'}
             except (OSError, ValueError, subprocess.SubprocessError, asyncio.TimeoutError) as exc:

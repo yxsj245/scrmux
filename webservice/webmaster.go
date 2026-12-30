@@ -50,6 +50,7 @@ type WebMaster struct {
 	devicesDiscoveredMu sync.RWMutex
 	pauseDiscovery      bool
 	staticFS            fs.FS
+	localADB            localADBRegistry
 }
 
 func New(cfgStore *config.Store, staticFS fs.FS) *WebMaster {
@@ -180,9 +181,13 @@ func (wm *WebMaster) registerAuthedRoutes(r *gin.Engine) {
 	// 串流页面与会话级操作
 	screen := authed.Group("/screen")
 	{
-		screen.GET("/:remoteuuid", wm.serveScreen)
+		screen.GET("/:remoteuuid", func(c *gin.Context) {
+			if wm.requireDeviceAccess(c, c.Param("remoteuuid")) {
+				wm.serveScreen(c)
+			}
+		})
 		screen.GET("/ws", wm.handleScreenWS)
-		screen.POST("/generate-share", MasterAdvancedMiddleware(wm.Nexus), wm.handleGenerateShare)
+		screen.POST("/generate-share", requireAdmin, MasterAdvancedMiddleware(wm.Nexus), wm.handleGenerateShare)
 	}
 
 	wm.registerAPIRoutes(authed.Group("/api"))
@@ -191,9 +196,9 @@ func (wm *WebMaster) registerAuthedRoutes(r *gin.Engine) {
 func (wm *WebMaster) registerAPIRoutes(api *gin.RouterGroup) {
 	// 会话与引导信息（Demo 模式可用）
 	api.GET("/console/bootstrap", wm.handleConsoleBootstrap)
-	api.GET("/system/info", wm.handleSystemInfo)
+	api.GET("/system/info", requireAdmin, wm.handleSystemInfo)
 	api.POST("/logout", wm.handleLogout)
-	api.Any("/mcp", MasterAdvancedMiddleware(wm.Nexus), gin.WrapH(wm.MCPManager.HttpHandler))
+	api.Any("/mcp", requireAdmin, MasterAdvancedMiddleware(wm.Nexus), gin.WrapH(wm.MCPManager.HttpHandler))
 
 	// 设备基础信息（Demo 模式可用）
 	device := api.Group("/device")
@@ -208,11 +213,25 @@ func (wm *WebMaster) registerAPIRoutes(api *gin.RouterGroup) {
 	if consts.DEMO_MODE {
 		return
 	}
-	api.GET("/device/local-android", wm.handleLocalAndroidList)
-	api.POST("/device/local-android", wm.handleLocalAndroidAdd)
+	api.GET("/device/local-android", requireAdmin, wm.handleLocalAndroidList)
+	api.POST("/device/local-android", requireAdmin, wm.handleLocalAndroidAdd)
 	api.POST("/device/local-android/mosaic", wm.handleLocalMosaic)
+	api.POST("/device/local-android/:uuid/power", wm.handleLocalPower)
+	api.POST("/device/local-android/:uuid/auto-shutdown", requireAccountAdmin, wm.handleLocalAutoShutdown)
+	api.GET("/device/local-android/:uuid/adb", requireAccountAdmin, wm.handleLocalADBStatus)
+	api.PUT("/device/local-android/:uuid/adb", requireAccountAdmin, func(c *gin.Context) {
+		if requireSameOrigin(c) {
+			wm.handleSetLocalADB(c)
+		}
+	})
 
-	serverCfg := api.Group("/config", wm.denyPINLogin())
+	users := api.Group("/users", requireAccountAdmin)
+	users.GET("", wm.handleListUsers)
+	users.POST("", wm.handleCreateUser)
+	users.PUT("/:id/devices", wm.handleAssignDevices)
+	users.DELETE("/:id", wm.handleDeleteUser)
+
+	serverCfg := api.Group("/config", requireAdmin, wm.denyPINLogin())
 	{
 		serverCfg.GET("", wm.handleGetConfig)
 		serverCfg.POST("", wm.handleUpdateConfig)
@@ -222,37 +241,37 @@ func (wm *WebMaster) registerAPIRoutes(api *gin.RouterGroup) {
 	api.GET("/auth/status", wm.handleAuthStatus)
 
 	// 设备变更操作
-	device.POST("/remove", wm.handleRemoveDevice)
-	device.POST("/updateDisplayName", wm.handleUpdateDeviceDisplayName)
+	device.POST("/remove", requireAdmin, wm.handleRemoveDevice)
+	device.POST("/updateDisplayName", requireAdmin, wm.handleUpdateDeviceDisplayName)
 
 	// 账户安全（PIN 登录禁止修改管理员账户）
 	account := api.Group("/account", wm.denyPINLogin())
 	{
 		account.GET("", wm.handleAccount)
 		account.POST("/password", wm.handleAccountPassword)
-		account.POST("/password-enabled", wm.handlePasswordEnabled)
-		account.POST("/passkey/begin", wm.handlePasskeyRegistrationBegin)
-		account.POST("/passkey/finish", wm.handlePasskeyRegistrationFinish)
-		account.POST("/passkey/delete", wm.handlePasskeyDelete)
+		account.POST("/password-enabled", requireAdmin, wm.handlePasswordEnabled)
+		account.POST("/passkey/begin", requireAdmin, wm.handlePasskeyRegistrationBegin)
+		account.POST("/passkey/finish", requireAdmin, wm.handlePasskeyRegistrationFinish)
+		account.POST("/passkey/delete", requireAdmin, wm.handlePasskeyDelete)
 	}
 	// PIN 用户存储独立管理，保持在 denyPINLogin() 之外
 	api.Any("/account/storage", wm.handleAccountStorage)
 
 	// VNC
-	vnc := api.Group("/vnc")
+	vnc := api.Group("/vnc", requireAdmin)
 	{
 		vnc.POST("/create", wm.handleCreateVncDevice)
 	}
 
 	// GameStream
-	gamestream := api.Group("/gamestream")
+	gamestream := api.Group("/gamestream", requireAdmin)
 	{
 		gamestream.GET("/discover", wm.handleGameStreamDiscover)
 		gamestream.POST("/pair", wm.handleGameStreamPair)
 	}
 
 	// Android（配对连接 + 需要主控高级权限的会话接口）
-	android := api.Group("/android")
+	android := api.Group("/android", requireAdmin)
 	{
 		android.POST("/discover", wm.handleAndroidDiscover)
 		android.POST("/pair", wm.handleAndroidPair)
@@ -317,6 +336,7 @@ func (wm *WebMaster) Close() {
 	wm.httpServer = nil
 	wm.serverMu.Unlock()
 
+	wm.stopAllLocalADB()
 	if srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

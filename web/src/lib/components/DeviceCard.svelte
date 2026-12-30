@@ -1,8 +1,9 @@
 <script lang="ts">
   import { fly } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
-  import type { Device, StreamingStatus } from '../types/device';
+  import type { Device, LocalAndroidPowerAction, StreamingStatus } from '../types/device';
   import { i18n } from '../stores/i18n.svelte';
+  import { canStartLocalAndroid } from '../utils/localAndroidPower';
 
   let {
     device,
@@ -16,6 +17,12 @@
     onRename,
     onToggleIgnore,
     onRemove,
+    canManage = false,
+    canAutoShutdown = false,
+    powerBusy = false,
+    autoShutdownBusy = false,
+    onPower = (_device: Device, _action: LocalAndroidPowerAction) => {},
+    onAutoShutdown = async (_device: Device, _enabled: boolean) => false,
   }: {
     device: Device;
     status?: StreamingStatus;
@@ -28,6 +35,12 @@
     onRename: (device: Device) => void;
     onToggleIgnore: (device: Device) => void;
     onRemove: (device: Device) => void;
+    canManage?: boolean;
+    canAutoShutdown?: boolean;
+    powerBusy?: boolean;
+    autoShutdownBusy?: boolean;
+    onPower?: (device: Device, action: LocalAndroidPowerAction) => void;
+    onAutoShutdown?: (device: Device, enabled: boolean) => Promise<boolean>;
   } = $props();
 
   let menuOpen = $state(false);
@@ -40,6 +53,20 @@
   const displayName = $derived(
     device.device_display_name || device.device_id || device.device_uuid
   );
+  const isPoweredOn = $derived(device.local_android_state === 'running');
+  const canStart = $derived(canStartLocalAndroid(device));
+  const powerStateLabel = $derived.by(() => {
+    switch (device.local_android_state) {
+      case 'running':
+        return i18n.t('devices.local_android_running');
+      case 'exited':
+        return i18n.t('devices.local_android_exited');
+      case 'created':
+        return i18n.t('devices.local_android_created');
+      default:
+        return device.local_android_state || '';
+    }
+  });
 
   const deviceIcon = $derived.by(() => {
     const t = (device.device_type || '').toLowerCase();
@@ -84,6 +111,12 @@
       menuOpen = false;
     }
   }
+
+  async function handleAutoShutdown(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const next = input.checked;
+    if (!(await onAutoShutdown(device, next))) input.checked = !next;
+  }
 </script>
 
 <svelte:window onclick={handleWindowClick} />
@@ -121,58 +154,60 @@
       </div>
     </div>
 
-    <div class="card-actions" bind:this={menuWrap}>
-      <button
-        type="button"
-        class="action-btn gear-btn"
-        title={i18n.t('devices.configure')}
-        onclick={() => onConfigure(device)}
-      >
-        <span class="icon">settings</span>
-      </button>
+    {#if canManage}
+      <div class="card-actions" bind:this={menuWrap}>
+        <button
+          type="button"
+          class="action-btn gear-btn"
+          title={i18n.t('devices.configure')}
+          onclick={() => onConfigure(device)}
+        >
+          <span class="icon">settings</span>
+        </button>
 
-      <button
-        type="button"
-        class={['action-btn', { open: menuOpen }]}
-        title={i18n.t('devices.more_actions')}
-        aria-expanded={menuOpen}
-        onclick={() => (menuOpen = !menuOpen)}
-      >
-        <span class="icon">more_vert</span>
-      </button>
+        <button
+          type="button"
+          class={['action-btn', { open: menuOpen }]}
+          title={i18n.t('devices.more_actions')}
+          aria-expanded={menuOpen}
+          onclick={() => (menuOpen = !menuOpen)}
+        >
+          <span class="icon">more_vert</span>
+        </button>
 
-      {#if menuOpen}
-        <div class="dropdown" role="menu" transition:popover>
-          <button
-            type="button"
-            role="menuitem"
-            onclick={() => { menuOpen = false; onRename(device); }}
-          >
-            <span class="icon">edit</span>
-            <span>{i18n.t('devices.rename')}</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            onclick={() => { menuOpen = false; onToggleIgnore(device); }}
-          >
-            <span class="icon">{ignored ? 'visibility' : 'visibility_off'}</span>
-            <span>{ignored ? i18n.t('devices.unignored') : i18n.t('devices.ignore')}</span>
-          </button>
-          <div class="divider"></div>
-          <button
-            type="button"
-            role="menuitem"
-            class="danger"
-            disabled={removing}
-            onclick={() => { menuOpen = false; onRemove(device); }}
-          >
-            <span class="icon">delete</span>
-            <span>{i18n.t('devices.remove')}</span>
-          </button>
-        </div>
-      {/if}
-    </div>
+        {#if menuOpen}
+          <div class="dropdown" role="menu" transition:popover>
+            <button
+              type="button"
+              role="menuitem"
+              onclick={() => { menuOpen = false; onRename(device); }}
+            >
+              <span class="icon">edit</span>
+              <span>{i18n.t('devices.rename')}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onclick={() => { menuOpen = false; onToggleIgnore(device); }}
+            >
+              <span class="icon">{ignored ? 'visibility' : 'visibility_off'}</span>
+              <span>{ignored ? i18n.t('devices.unignored') : i18n.t('devices.ignore')}</span>
+            </button>
+            <div class="divider"></div>
+            <button
+              type="button"
+              role="menuitem"
+              class="danger"
+              disabled={removing}
+              onclick={() => { menuOpen = false; onRemove(device); }}
+            >
+              <span class="icon">delete</span>
+              <span>{i18n.t('devices.remove')}</span>
+            </button>
+          </div>
+        {/if}
+      </div>
+    {/if}
   </div>
 
   <div class="meta-bar" title={device.device_pairing === 'credentials_present' ? i18n.t('wizard.gamestream_credentials_saved') : ''}>
@@ -182,16 +217,59 @@
     {/if}
   </div>
 
+  {#if device.local_android_state}
+    <div class="power-bar">
+      <div class="power-status">
+        <span class={['power-dot', { running: isPoweredOn }]}></span>
+        <span>{powerStateLabel}</span>
+      </div>
+      <div class="power-actions">
+        {#if canAutoShutdown && typeof device.auto_shutdown === 'boolean'}
+          <label class="auto-shutdown">
+            <span>{i18n.t('devices.auto_shutdown')}</span>
+            <input
+              type="checkbox"
+              class="switch"
+              checked={device.auto_shutdown}
+              disabled={autoShutdownBusy}
+              aria-label={`${i18n.t('devices.auto_shutdown')} ${displayName}`}
+              onchange={handleAutoShutdown}
+            />
+          </label>
+        {/if}
+        {#if isPoweredOn || canStart}
+          <button
+            type="button"
+            class="power-btn"
+            disabled={powerBusy}
+            onclick={() => onPower(device, isPoweredOn ? 'stop' : 'start')}
+          >
+            <span class={['icon', { spin: powerBusy }]}>
+              {powerBusy ? 'progress_activity' : 'power_settings_new'}
+            </span>
+            <span>
+              {powerBusy
+                ? i18n.t(isPoweredOn ? 'devices.power_stopping' : 'devices.power_starting')
+                : i18n.t(isPoweredOn ? 'devices.power_stop' : 'devices.power_start')}
+            </span>
+          </button>
+        {/if}
+      </div>
+    </div>
+  {/if}
+
   <div class="card-footer">
     {#if isStreaming}
       <button type="button" class="btn-live" onclick={() => onStream(device)}>
         <span class="icon">cast_connected</span>
         <span>{i18n.t('devices.join_stream')}</span>
       </button>
-      <button type="button" class="btn-sub" onclick={() => onRemoteConfig(device)}>
-        <span class="icon">tune</span>
-        <span>{i18n.t('devices.remote_config')}</span>
-      </button>
+      {#if canManage}
+        <button type="button" class="btn-sub" onclick={() => onRemoteConfig(device)}>
+          <span class="icon">tune</span>
+          <span>{i18n.t('devices.remote_config')}</span>
+        </button>
+      {/if}
     {:else}
       <button type="button" class="btn-start" onclick={() => onStream(device)}>
         <span class="icon">play_arrow</span>
@@ -527,6 +605,119 @@
     flex-shrink: 0;
   }
 
+  .power-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 9px 12px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--bg-canvas);
+  }
+
+  .power-status {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .power-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    flex-shrink: 0;
+
+    &.running {
+      background: var(--success);
+    }
+  }
+
+  .power-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .auto-shutdown {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .switch {
+    appearance: none;
+    width: 38px;
+    height: 22px;
+    border-radius: 999px;
+    background: var(--border-strong);
+    position: relative;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 0.15s;
+
+    &::after {
+      content: '';
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #fff;
+      transition: transform 0.15s;
+    }
+
+    &:checked {
+      background: var(--accent);
+      &::after { transform: translateX(16px); }
+    }
+    &:disabled { opacity: 0.45; cursor: not-allowed; }
+  }
+
+  .power-btn {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    transition: border-color 0.15s, background-color 0.15s;
+
+    .icon {
+      font-size: 16px;
+    }
+
+    &:hover:not(:disabled) {
+      border-color: var(--border-strong);
+      background: var(--accent-soft);
+    }
+    &:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+  }
+
+  .spin {
+    animation: spin 1s linear infinite;
+  }
+  @keyframes spin {
+    to { transform: rotate(360deg); }
+  }
+
   .card-footer {
     margin-top: auto;
     display: flex;
@@ -623,13 +814,19 @@
     .btn-start,
     .btn-live,
     .btn-sub,
+    .power-btn,
+    .switch,
     .btn-start .icon,
     .btn-live .icon,
-    .btn-sub .icon {
+    .btn-sub .icon,
+    .power-btn .icon {
       transition-duration: 0.01ms !important;
     }
 
     .status-dot.live::after {
+      animation: none;
+    }
+    .spin {
       animation: none;
     }
   }

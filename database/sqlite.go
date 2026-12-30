@@ -69,6 +69,14 @@ func InitDB(dbPath string) (*sql.DB, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate devices: %w", err)
 	}
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS user_devices (
+		user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		device_uuid TEXT NOT NULL REFERENCES devices(device_uuid) ON DELETE CASCADE,
+		PRIMARY KEY (user_id, device_uuid)
+	)`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("迁移设备分配表失败：%w", err)
+	}
 
 	return db, nil
 }

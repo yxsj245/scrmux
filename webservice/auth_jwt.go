@@ -78,7 +78,7 @@ func (wm *WebMaster) HybridAuthMiddleware() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "Authentication check failed"})
 			return
 		}
-		if err != nil || claims.Role != "admin" {
+		if err != nil {
 			accept := c.GetHeader("Accept")
 			if strings.Contains(accept, "text/html") {
 				if wm.configStore.Get().PIN != "" && wm.isTrustedIP(c.ClientIP()) {
