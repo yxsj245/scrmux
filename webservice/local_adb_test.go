@@ -689,7 +689,7 @@ func TestLocalADBConnectionLimit(t *testing.T) {
 func TestLocalADBProxyProtocol(t *testing.T) {
 	env := newADBTestEnv(t)
 	t.Setenv("ARK_ADB_TRUSTED_PROXY_IP", "127.0.0.1")
-	adbTestStatus(t, env.enable("198.51.100.7", "2001:db8::7"))
+	adbTestStatus(t, env.enable("198.51.100.7", "2001:db8::7", "127.0.0.1"))
 	addr := env.listenAddr()
 	dst4 := netip.MustParseAddr("192.0.2.10")
 	dst6 := netip.MustParseAddr("2001:db8::10")
@@ -725,7 +725,7 @@ func TestLocalADBProxyProtocol(t *testing.T) {
 		send []byte
 	}{
 		{"非白名单来源", append(adbTestProxyHeader(0x11, 0x21, netip.MustParseAddr("198.51.100.8"), dst4, nil), []byte("x")...)},
-		{"无 PROXY 头", []byte("GET / HTTP/1.1\r\nHost: x\r\n\r\n")},
+		{"代理本身在白名单，但未附 PROXY 头", []byte("CNXN\x00\x00\x00\x01direct-payload")},
 		{"LOCAL 命令", append(adbTestProxyHeader(0x11, 0x20, src4, dst4, nil), []byte("x")...)},
 		{"UDP 传输", append(adbTestProxyHeader(0x22, 0x21, netip.MustParseAddr("2001:db8::7"), dst6, nil), []byte("x")...)},
 		{"畸形 TLV", append(adbTestProxyHeader(0x11, 0x21, src4, dst4, []byte{0x01, 0x00, 0x20, 'a', 'b'}), []byte("x")...)},
@@ -757,16 +757,26 @@ func TestLocalADBProxyProtocol(t *testing.T) {
 	adbTestExpectClosed(t, conn)
 	_ = conn.Close()
 	localADBProxyHeaderLimit = previousProxyLimit
+}
 
+func TestLocalADBDirectConnectionWithTrustedProxyConfigured(t *testing.T) {
+	env := newADBTestEnv(t)
 	t.Setenv("ARK_ADB_TRUSTED_PROXY_IP", "203.0.113.5")
+	adbTestStatus(t, env.enable("127.0.0.1", "198.51.100.7"))
+	payload := []byte("CNXN\x00\x00\x00\x01direct-payload")
+	conn := env.dial(env.listenAddr())
+	adbTestSend(t, conn, payload, payload)
+	_ = conn.Close()
+
+	head := adbTestProxyHeader(0x11, 0x21, netip.MustParseAddr("198.51.100.7"), netip.MustParseAddr(adbTestListenIP), nil)
 	adbTestStatus(t, env.enable("198.51.100.7"))
 	before := env.upstream.accepts.Load()
 	conn = env.dial(env.listenAddr())
-	_, _ = conn.Write(append(head4, payload...))
+	_, _ = conn.Write(append(head, payload...))
 	adbTestExpectClosed(t, conn)
 	_ = conn.Close()
 	if got := env.upstream.accepts.Load(); got != before {
-		t.Fatalf("不可信实际来源不应触达上游（%d → %d）", before, got)
+		t.Fatalf("不在白名单的直连来源不能通过 PROXY 头触达上游（%d → %d）", before, got)
 	}
 }
 

@@ -151,7 +151,7 @@ func localADBTrustedProxy() (netip.Addr, error) {
 // 127.0.0.1:<端口> 已被占用，同机代理应改填专用回环地址（如 127.0.0.2）。
 // 同机部署时受信 TCP 代理的公网入口必须拒绝客户端自带的 PROXY 头并强制生成
 // PROXYv2，否则任何本机进程或远端客户端都能伪造白名单来源；面板无法验证代理配置。
-// 普通 TCP 隧道不追加 PROXYv2 时会被拒绝，不回退到代理自身的 IP。
+// 可信代理必须附带 PROXY v2，不回退到代理自身的 IP；其他对端按实际 TCP 来源匹配白名单。
 func localADBListenConfig() (netip.Addr, netip.Addr, error) {
 	proxy, err := localADBTrustedProxy()
 	if err != nil {
@@ -482,10 +482,7 @@ func (s *localADBSession) handle(client net.Conn) {
 		return
 	}
 	source := remote
-	if s.trustedProxy.IsValid() {
-		if remote != s.trustedProxy {
-			return
-		}
+	if remote == s.trustedProxy {
 		parsed, err := localADBReadProxyHeader(client)
 		if err != nil {
 			return
