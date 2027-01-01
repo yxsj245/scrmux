@@ -1,0 +1,40 @@
+--- manage.sh
++++ manage.sh
+@@ -43,6 +43,18 @@
+     [[ -f $d/defaults.env && -f $d/compose.yaml && -f $d/compose.gpu.yaml && -f $d/compose.lucky.yaml && -d $d/compat && -d $d/gpu ]] || return 1
+     [[ $1 == 12 ]] || [[ -f $d/compose.override.yaml ]]
+ }
++# 每版模板 omx 三件套在板外生成；新建实例复制到实例专属目录，再写两者的绝对路径。
++omx_ok() {
++    local d
++    d=$(template_dir "$1") || return 1
++    [[ -f $d/omx/compose.omx.yaml && -f $d/omx/media_codecs_google_video.xml && -f $d/omx/libOmxCore.so ]]
++}
++install_omx() {
++    local n=$1 dir=$BASE/$1/omx
++    install -d -m 0755 -- "$dir" &&
++        install -m 0644 -- "$2/compose.omx.yaml" "$2/media_codecs_google_video.xml" "$2/libOmxCore.so" "$dir/" &&
++        printf 'OMX_DIR=%s\nOMX_SOCKET_DIR=%s/stream/omx\n' "$dir" "$BASE" >> "$BASE/$n/.env"
++}
+ managed() {
+     local n=$1 actual version
+     name_ok "$n" && [[ ! -L $BASE/$n && -f $BASE/$n/.env && ! -L $BASE/$n/.env ]] || return 1
+@@ -341,6 +353,8 @@
+     n="$stem-Android$version"
+     d=$(template_dir "$version") || return 1
+     template_ok "$version" || { error "Android $version 模板不完整，请先准备 $d 下的模板文件。"; return 1; }
++    omx_ok "$version" || { error "Android $version 模板缺少硬编组件（$d/omx 下需有 compose.omx.yaml、media_codecs_google_video.xml、libOmxCore.so），请补齐后重试，未创建实例。"; return 1; }
++    [[ -d $BASE/stream/omx ]] || { error "硬编套接字目录 $BASE/stream/omx 不存在，请先启动 scrmux-ark 服务后重试，未创建实例。"; return 1; }
+     [[ ! -e $BASE/$n && ! -L $BASE/$n && ! -e $DATA_ROOT/$n && ! -L $DATA_ROOT/$n ]] && ! docker container inspect "$n" >/dev/null 2>&1 &&
+         [[ -z $(docker ps -aq --filter "label=com.docker.compose.project=${n,,}") ]] ||
+         { error '同名配置、容器或数据已存在，未覆盖。'; return 1; }
+@@ -350,7 +364,8 @@
+     port=$(next_port) || return 1
+     validate_image "$version" "$(value "$d/defaults.env" REDROID_IMAGE)" || return 1
+     mkdir -m 0700 -- "$BASE/$n" "$DATA_ROOT/$n" && mkdir -m 0700 -- "$DATA_ROOT/$n/data" && cp -- "$d/defaults.env" "$BASE/$n/.env" &&
+-        write_access "$n" "$port" "$version" || { error '创建目录或配置失败，未覆盖旧实例；请检查路径后重试。'; return 1; }
++        install_omx "$n" "$d/omx" && write_access "$n" "$port" "$version" ||
++        { error '创建目录、硬编组件或配置失败，未覆盖旧实例；请检查路径后重试。'; return 1; }
+     printf '已分配 %s 的 ADB 端口：%s。\n' "$n" "$port"
+     start_instance "$n"
+ }

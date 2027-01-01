@@ -1,0 +1,12 @@
+--- manage.sh
++++ manage.sh
+@@ -26,6 +26,9 @@
+         printf '%s/compose.yaml:%s/compose.override.yaml:%s/compose.gpu.yaml' "$d" "$d" "$d"
+     fi
+     [[ $2 != lucky ]] || printf ':%s/compose.lucky.yaml' "$d"
++    if [[ $(setting "$3" OMX_DIR) == "$BASE/$3/omx" ]]; then
++        printf ':%s/%s/omx/compose.omx.yaml' "$BASE" "$3"
++    fi
+     printf ':%s/compose.preload.yaml' "$T"
+     if [[ -n $(setting "$3" GAME_BASE) ]]; then
+         printf ':%s/compose.game.yaml' "$T"

@@ -1,5 +1,6 @@
 import asyncio
 import socket
+import struct
 import unittest
 from unittest.mock import Mock, patch
 
@@ -46,3 +47,16 @@ class VideoAdmissionTest(unittest.IsolatedAsyncioTestCase):
                 await self.connect(True)
         self.assertFalse(supervisor.video_start.locked())
         self.assertEqual(len(supervisor.video_procs), 1)
+
+    async def test_only_media_process_can_use_omx(self):
+        listener, client = Mock(), Mock()
+        listener.accept.side_effect = [(client, None)] * 3 + [StopAsyncIteration]
+        client.__enter__ = Mock(return_value=client)
+        client.__exit__ = Mock(return_value=False)
+        client.getsockopt.side_effect = [struct.pack('3i', pid, uid, 0)
+                                         for pid, uid in [(1, 2000), (0, 1046), (123, 1046)]]
+        with patch.object(asyncio, 'create_subprocess_exec', side_effect=OSError('模拟启动失败')) as start:
+            with self.assertRaisesRegex(OSError, '模拟启动失败'):
+                await supervisor.accept_loop(listener, omx=True)
+            self.assertEqual(start.await_count, 1)
+            self.assertEqual(start.await_args.args[-2:], (str(supervisor.OMX), '123'))

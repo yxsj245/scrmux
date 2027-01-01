@@ -13,6 +13,7 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import sys
 
 from local_android import LocalAndroid
@@ -28,6 +29,8 @@ FFMPEG = BIN / 'ffmpeg'
 CONNECT = BIN / 'connect.sh'
 VIDEO = BIN / 'video.sh'
 RENDER = Path(__file__).with_name('render.py')
+OMX = Path(__file__).with_name('omx.py')
+MEDIA_CODEC_UID = 1046  # Android AID_MEDIA_CODEC
 ROOT_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 CHILD_PATH = '/usr/bin:/bin:/opt/scrmux/ark'
 DEVNULL = asyncio.subprocess.DEVNULL
@@ -65,7 +68,8 @@ def check() -> int:
     manager = Path(os.environ.get('ARK_MANAGER', ''))
     data = Path(os.environ.get('ARK_DATA', ''))
     paths = (
-        PANEL, VIDEO, BIN / 'prepare.sh', CONNECT, BIN / 'devices.py', RENDER,
+        PANEL, VIDEO, BIN / 'prepare.sh', CONNECT, BIN / 'devices.py', RENDER, OMX,
+        OMX.with_name('virtual_display.py'),
         manager, manager.parent / 'stream' / 'redroid-mpp.py', manager.parent / 'stream' / 'rga.py',
         manager.parent / 'stream' / 'venv' / 'bin' / 'python',
         manager.parent / 'stream' / 'mpp-library', FFMPEG, VENV, Path('/usr/bin/setpriv'),
@@ -134,11 +138,15 @@ async def reap_video(proc: asyncio.subprocess.Process) -> None:
     video_procs.discard(proc)
 
 
-async def accept_loop(listener: socket.socket, mosaic=False) -> None:
+async def accept_loop(listener: socket.socket, mosaic=False, *, omx=False) -> None:
     loop = asyncio.get_running_loop()
     while True:
         client, _ = await loop.sock_accept(listener)
         with client:
+            if omx:
+                pid, uid, _ = struct.unpack('3i', client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                if uid != MEDIA_CODEC_UID or pid <= 0:
+                    continue
             client.setblocking(True)
             # 单机与拼屏共用最后一个名额，创建子进程会让出事件循环，须登记后再放行。
             async with video_start:
@@ -146,6 +154,8 @@ async def accept_loop(listener: socket.socket, mosaic=False) -> None:
                     log.warning('硬编接口并发连接已达上限 2，拒绝新连接')
                     continue
                 command = [str(VENV), '-EsBu', str(RENDER), 'mosaic'] if mosaic else ['/bin/bash', str(VIDEO)]
+                if omx:
+                    command = [str(VENV), '-EsBu', str(OMX), str(pid)]
                 proc = await asyncio.create_subprocess_exec(
                     *command, stdin=client.fileno(), stdout=client.fileno(),
                     stderr=None, env=child_env(str(ROOT), ROOT_PATH) | {'REDROID_WEB_REFRESH': '1'},
@@ -174,6 +184,14 @@ async def run() -> None:
     listener = bind_socket(SOCKET)
     mosaic = RUNTIME / 'mosaic.sock'
     preview = bind_socket(mosaic)
+    # 容器只读挂载此独立目录，不暴露面板管理套接字；重启后仍使用同一目录。
+    directory = Path(os.environ['ARK_MANAGER']).parent / 'stream' / 'omx'
+    directory.mkdir(exist_ok=True)
+    directory.chmod(0o711)
+    endpoint = directory / 'encode.sock'
+    encoder = bind_socket(endpoint)
+    os.chmod(endpoint, 0o600)
+    os.chown(endpoint, MEDIA_CODEC_UID, -1)
     os.environ['ARK_MOSAIC'] = str(mosaic)
     os.environ['ARK_VIDEO'] = str(SOCKET)
     local = LocalAndroid(Path(os.environ['ARK_MANAGER']).parent, Path(os.environ['ARK_DEVICES']),
@@ -195,6 +213,7 @@ async def run() -> None:
         asyncio.create_task(server.serve_forever()),
         asyncio.create_task(accept_loop(listener)),
         asyncio.create_task(accept_loop(preview, True)),
+        asyncio.create_task(accept_loop(encoder, omx=True)),
         asyncio.create_task(connect_loop()),
         asyncio.create_task(watch('adb', adb)),
         asyncio.create_task(watch('idle', idle)),

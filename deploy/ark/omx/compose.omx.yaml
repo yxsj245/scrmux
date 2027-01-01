@@ -1,0 +1,18 @@
+services:
+  android:
+    volumes:
+      - type: bind
+        source: ${OMX_DIR:?请设置硬编组件目录}/libOmxCore.so
+        target: /vendor/lib/libOmxCore.so
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${OMX_DIR:?}/media_codecs_google_video.xml
+        target: /vendor/etc/media_codecs_google_video.xml
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${OMX_SOCKET_DIR:?请设置硬编套接字目录}
+        target: /vendor/etc/scrmux
+        read_only: true
+        bind: {create_host_path: false}

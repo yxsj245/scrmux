@@ -1,12 +1,15 @@
 import importlib.util
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import socket
 import struct
+import sys
 import tempfile
 import threading
+import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import render
 
@@ -197,3 +200,176 @@ class DisplayTest(unittest.TestCase):
                     mpp.run_modes(*args)
                 self.assertEqual([c.args[1:] for c in change.call_args_list],
                                  [((1080, 2400), 60), ((1080, 2320), 60), ((600, 960), 5)])
+
+
+class EncoderDisplayTest(unittest.TestCase):
+    """ADB 硬编采集：只恢复启动刷新率，并复用实例采集锁挡住受管采集和自动关机。"""
+
+    first = 'First-Android12'
+    second = 'Second-Android16'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.ipc = {self.first: self.base / 'proc' / '2301' / 'root' / 'ipc',
+                    self.second: self.base / 'proc' / '2302' / 'root' / 'ipc'}
+        for ipc in self.ipc.values():
+            ipc.mkdir(parents=True)
+            (ipc / 'hwc-mode.sock').touch()
+        self.lock = {name: self.base / name / '.stream.lock' for name in self.ipc}
+        for path in self.lock.values():
+            path.parent.mkdir(parents=True)
+            path.touch()
+        devices = {5601: (self.first, 'cid-first', self.ipc[self.first]),
+                   5602: (self.second, 'cid-second', self.ipc[self.second])}
+
+        @contextmanager
+        def instances(base):
+            self.assertEqual(base, self.base)  # 必须复用监督进程的受管清单核对。
+            yield devices
+
+        self.namespaces = {'/proc/4242/ns/pid': (0, 7), '/proc/6000/ns/pid': (0, 9)}
+        for name, ipc in self.ipc.items():
+            self.namespaces[str(ipc.parents[1] / 'ns' / 'pid')] = (0, 7 if name == self.first else 9)
+
+        def namespace(path):
+            # 实际实现读 /proc/<pid>/ns/pid，由内核决定进程属于哪个容器。
+            if str(path) not in self.namespaces:
+                raise FileNotFoundError(str(path))
+            return self.namespaces[str(path)]
+
+        self.enterContext(patch.object(render, 'instances', instances))
+        self.enterContext(patch.object(render, 'mpp', mpp, create=True))
+        self.enterContext(patch.object(render, 'pid_namespace', namespace))
+        self.enterContext(patch.object(render, 'check_display', return_value=((1080, 1920), 60)))
+        self.geometry = self.enterContext(patch.object(
+            mpp, 'display_geometry', return_value=(1, 960, 540, 960, 540, (1080, 1920))))
+        self.set_mode = self.enterContext(patch.object(mpp, 'set_mode'))
+        self.wait_mode = self.enterContext(patch.object(mpp, 'wait_mode'))
+
+    def mode_socket(self, name):
+        return str(self.ipc[name] / 'hwc-mode.sock')
+
+    def test_restores_startup_rate_at_current_size(self):
+        with patch('builtins.print') as log:
+            with render.encoder_display(self.base, 4242) as cid:
+                self.assertEqual(cid, 'cid-first')
+                # 采集期间独占实例采集锁：受管串流、拼屏、自动关机和电源操作都不能并行。
+                with self.assertRaises(BlockingIOError):
+                    mpp.stream_lock(self.lock[self.first])
+                os.utime(self.lock[self.first], (1_000_000, 1_000_000))
+            # 退出只更新锁时间并释放锁，降档交给空闲巡检。
+            self.assertGreater(self.lock[self.first].stat().st_mtime, 1_000_000)
+        self.assertEqual(log.call_args_list, [
+            call(f'{self.first} ADB 硬编采集：保持当前物理尺寸 1080×1920，恢复启动刷新率 60 Hz', file=sys.stderr),
+            call(f'{self.first} ADB 硬编采集结束，由空闲巡检降档', file=sys.stderr),
+        ])
+        self.assertEqual(self.geometry.call_args_list, [call('cid-first', wake=True)])
+        self.assertEqual(self.set_mode.call_args_list, [call(self.mode_socket(self.first), (1080, 1920), 60)])
+        self.assertEqual(self.wait_mode.call_args_list, [
+            call('cid-first', (1080, 1920), 60, mode_socket=self.mode_socket(self.first))])
+        os.close(mpp.stream_lock(self.lock[self.first]))
+
+    def test_rejects_unverified_peer(self):
+        before = self.lock[self.first].stat().st_mtime_ns
+        for pid, message in ((0, '标识无效'), (-3, '标识无效'), (True, '标识无效'), ('4242', '标识无效'),
+                             (9999, '已退出或不可见')):
+            with self.assertRaisesRegex(ValueError, message):
+                with render.encoder_display(self.base, pid):
+                    self.fail('未核对的采集进程不能进入')
+        self.namespaces['/proc/6000/ns/pid'] = (0, 5)  # 宿主进程或其它容器的进程。
+        with self.assertRaisesRegex(ValueError, '不属于唯一受管安卓实例'):
+            with render.encoder_display(self.base, 6000):
+                self.fail('其它名称空间的进程不能驱动受管实例')
+        self.namespaces[str(self.ipc[self.second].parents[1] / 'ns' / 'pid')] = (0, 7)
+        with self.assertRaisesRegex(ValueError, '不属于唯一受管安卓实例'):
+            with render.encoder_display(self.base, 4242):
+                self.fail('归属不唯一时不能进入')
+        self.set_mode.assert_not_called()
+        self.wait_mode.assert_not_called()
+        # 同一凭据只能驱动它所属的实例。
+        self.namespaces[str(self.ipc[self.second].parents[1] / 'ns' / 'pid')] = (0, 9)
+        self.namespaces['/proc/6000/ns/pid'] = (0, 9)
+        with patch('builtins.print'):
+            with render.encoder_display(self.base, 6000) as cid:
+                self.assertEqual(cid, 'cid-second')
+        self.assertEqual(self.set_mode.call_args_list, [call(self.mode_socket(self.second), (1080, 1920), 60)])
+        self.assertEqual(self.lock[self.first].stat().st_mtime_ns, before)
+        os.close(mpp.stream_lock(self.lock[self.second]))
+
+    def test_reports_busy_capture(self):
+        with patch.object(mpp, 'stream_lock', side_effect=BlockingIOError):
+            with self.assertRaisesRegex(RuntimeError, '正在串流或切换显示'):
+                with render.encoder_display(self.base, 4242):
+                    self.fail('已有采集时不能进入')
+        self.geometry.assert_not_called()
+        self.set_mode.assert_not_called()
+        self.wait_mode.assert_not_called()
+
+    def test_releases_lock_when_display_not_ready(self):
+        self.wait_mode.side_effect = RuntimeError('物理屏、刷新率、合成缓冲与触控视口未同步，请检查显示覆盖后重试')
+        with patch('builtins.print'), self.assertRaisesRegex(RuntimeError, '未同步'):
+            with render.encoder_display(self.base, 4242):
+                self.fail('刷新率未确认时不能进入编码')
+        self.assertEqual(self.set_mode.call_args_list, [call(self.mode_socket(self.first), (1080, 1920), 60)])
+        os.close(mpp.stream_lock(self.lock[self.first]))
+
+    def test_releases_lock_when_body_fails(self):
+        class Broken(Exception):
+            pass
+
+        with patch('builtins.print'), self.assertRaises(Broken):
+            with render.encoder_display(self.base, 4242):
+                os.utime(self.lock[self.first], (1_000_000, 1_000_000))
+                raise Broken()
+        self.assertGreater(self.lock[self.first].stat().st_mtime, 1_000_000)
+        os.close(mpp.stream_lock(self.lock[self.first]))
+
+    def test_capture_lock_blocks_idle_shutdown(self):
+        from local_android import AUTO_FILE, auto_shutdown
+
+        (self.base / AUTO_FILE).write_text('{"First-Android12": true}')
+        devices = self.base / 'devices.list'
+        devices.write_text(f'5601 {self.first}\n5602 {self.second}\n')
+        now = 2_000_000_000
+        os.utime(self.lock[self.first], (now - 5000, now - 5000))
+        seen = {}
+        with patch.dict(os.environ, {'ARK_LOCAL_DEVICES': str(devices)}), \
+                patch('local_android.container_state', return_value='running'), \
+                patch('local_android.stop_container') as stop, patch('builtins.print'):
+            with render.encoder_display(self.base, 4242):
+                self.assertEqual(auto_shutdown(self.base, [(self.first, 'cid-first')], seen, 1800, now=now), [])
+                stop.assert_not_called()
+            self.assertEqual(seen[self.first], now)
+        os.close(mpp.stream_lock(self.lock[self.first]))
+
+    def test_idle_degrades_after_capture(self):
+        devices = self.base / 'devices.list'
+        devices.write_text(f'5601 {self.first}\n5602 {self.second}\n')
+        for path in self.lock.values():
+            os.utime(path, (1_000_000, 1_000_000))
+        captured = []
+
+        def sleep(_):
+            if captured:
+                raise StopIteration
+            captured.append(True)
+            with patch('builtins.print'):
+                with render.encoder_display(self.base, 4242):
+                    pass
+
+        with patch.dict(os.environ, {'ARK_LOCAL_DEVICES': str(devices)}), \
+                patch('builtins.print'), patch.object(time, 'sleep', sleep):
+            with self.assertRaises(StopIteration):
+                render.idle(self.base)
+        first = self.mode_socket(self.first)
+        self.assertEqual(self.set_mode.call_args_list, [
+            call(first, (540, 960), 5), call(self.mode_socket(self.second), (540, 960), 5),
+            call(first, (1080, 1920), 60), call(first, (540, 960), 5)])
+        self.assertEqual(self.wait_mode.call_args_list, [
+            call('cid-first', (540, 960), 5, idle=True, mode_socket=first),
+            call('cid-second', (540, 960), 5, idle=True, mode_socket=self.mode_socket(self.second)),
+            call('cid-first', (1080, 1920), 60, mode_socket=first),
+            call('cid-first', (540, 960), 5, idle=True, mode_socket=first)])
+        self.assertGreater(self.lock[self.first].stat().st_mtime, 1_000_000)

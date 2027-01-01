@@ -59,6 +59,38 @@ ADB 调试默认关闭，服务重启后需重新开启。管理员在受管手�
 
 **用 Lucky 转发：** 网页可继续走普通 HTTPS 反代；ADB 要另建 TCP 端口转发，在支持该选项的 Lucky 上启用「追加 ProxyProtocolV2」，禁用从不受信公网来源接收代理首部。`ARK_ADB_TRUSTED_PROXY_IP` 填面板实际看到的 Lucky TCP 来源。普通 `X-Forwarded-For` 和 `X-Real-IP` 请求头只适用于网页，不用于 ADB。只用局域网直连时不需要配置 `ARK_ADB_TRUSTED_PROXY_IP`。保留 systemd 和主机防火墙约束，不要将 `IPAddressAllow` 放宽到全网。
 
+### QtScrcpy / scrcpy 直连硬编（Android 12 和 16）
+
+已接入的 Android 12 和 16 实例使用 H.264，编码器留空。`scrcpy -s <序列号> --list-encoders` 中 H.264 应只有 `OMX.redroid.h264.encoder`。它是安卓 MediaCodec 的 Surface 输入组件，编码在宿主 VEPU 上完成。服务未就绪、设备忙、不支持的输入或显式选择 Google H.264 软编都会失败，不回退。该策略影响实例内所有使用系统 AVC 编码的应用，包括可能不兼容的字节缓冲录制；不改变 H.264 解码、其他格式、自带编码器或 Windows 解码方式。
+
+- 只连接 ADB 不提刷。首帧到来时恢复启动刷新率，保持当下物理尺寸以免编码器反复重建。退出后由空闲巡检降档。与网页版、桌面、拼屏按实例互斥，共用两个并发名额。要切换入口先断开原投屏。
+- 「新建虚拟显示屏」可填 `1080x1920/320`，斜杠后是 **DPI**，帧率在另一项填 `60`。新屏不是主屏的复制。只有一个归属 shell 的 scrcpy 副屏，且该屏为空或仅有 Android 16 的系统副屏桌面时，安装了 `io.scrmux.desktop` 的设备会直接显示铺满窗口的应用网格，可搜索、点开应用，返回键回到列表。未安装时沿用 Launcher3 右下角抽屉。已有应用的副屏不抢焦点。也可用 `scrcpy --new-display=1080x1920/320 --start-app=com.android.settings` 直接打开设置。
+- **声音单独连接**：QtScrcpy 视频服务的 `audio=false` 是正常参数。在主窗口设备框选中同一台设备，点「开始音频」，不需要「安装 sndcpy」。音频走系统输出，不采集麦克风，默认不再由安卓本地播放。关闭视频窗口不等于停止音频；换设备或结束时点「停止音频」或完全退出 Qt。不要同时运行其他音频转发。
+- **Windows 原声按钮**：需要可从 PATH 启动的 `pwsh.exe`、`scrcpy.exe` 及 Qt 目录内的 `adb.exe`。将 `deploy/ark/qt-audio/` 中两个文件一起放到 QtScrcpy 目录。脚本使用 Qt 传入的设备和回环端口，端口仅跟踪启停，声音由独立的 `scrcpy --no-video --no-window --no-control --require-audio --audio-source=output --audio-codec=raw --audio-buffer=80` 播放。此设置对这份客户端所连的设备生效，须支持 scrcpy 系统音频转发。若启动失败，检查 Qt 日志和 `%TEMP%\scrmux-audio.log`，停止音频后重试。要恢复原版音频，先停止播放，再从对应 QtScrcpy 发行包提取原 `sndcpy.bat` 替换。
+- 故障先查 `journalctl -u scrmux-ark` 和 `adb logcat -s ScrmuxOMX scrcpy ACodec`。核对 `dumpsys SurfaceFlinger` 的 `activeMode` 和 `mIdealPeriod`，连续滑动核实实际出帧及 `/proc/interrupts` 的 `rkvenc-core` 增量。静止时不保证持续满帧。不要单靠编码器名字判定硬编。
+
+**板外准备**：确认目标有 32 位 ARM `vendor.media.omx`、reDroid 原厂 OMX 插件与 `OMX.redroid.h264.encoder` 声明，`debug.stagefright.ccodec=0`，GBM 线性 RGBA/RGBX，并已登记到本机设备清单。两版分别核对原厂清单和启动参数；镜像更新后重新验证，不跨镜像盲用覆盖。使用 Windows NDK 和 [AOSP OpenMAX 头文件目录](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/headers/media_plugin/media/openmax/)，从同一目标复制原 `vendor/etc/media_codecs_google_video.xml` 和基础 `compose.yaml` 至板外。输出目录必须独立于模板：
+
+```powershell
+# 先设置 ANDROID_NDK_HOME，$headers、$out、$serial、$original、$template 和虚拟环境解释器 $python。
+$api = adb -s $serial shell getprop ro.build.version.sdk
+./deploy/ark/omx/build.ps1 -Headers $headers -Api $api -Output $out
+& $python -B deploy/ark/omx/prepare.py $original $template $out
+```
+
+**副屏桌面单独更新**：在 Windows 上使用 JDK、目标 Android SDK 的平台库、构建工具和同一签名库，先在进程环境中设置 `DESKTOP_STORE_PASS`，再执行下列命令。应用没有 HOME 注册，不替换主桌面。配套更新 `virtual_display.py` 后在下次新建副屏时生效，不必重启服务。以下安装命令仅用于单机更新。模板预装需同步更新对应版本的共享目录。
+
+```powershell
+./deploy/ark/desktop/build.ps1 -AndroidJar $androidJar -Tools $buildTools -Api $api -KeyStore $keyStore -Output $out
+adb -s $serial install -r "$out/desktop.apk"
+```
+
+**新建模板**：在管理器的 `template/android12/omx`（12）、`template/omx`（16）分别放入已验证的 `compose.omx.yaml`、`media_codecs_google_video.xml`、`libOmxCore.so`。把签名一致的桌面 APK 以 0644 放在 `template/preload/<安卓版本>/io.scrmux.desktop/Desktop.apk`，目录 0755，随只读预装在开机时扫描。管理器先应用 `omx/manager.patch`，再应用 `omx/rollout.patch`，各补丁只应用一次。新建实例复制本版硬编组件并自动写入配置，缺组件则拒绝创建。新实例还需通过面板登记并保持本机 ADB 访问策略，未登记的编码请求会被拒绝。
+
+**已有实例**：先在隔离实例验证，确认目标没有活跃观看。持有管理锁和实例采集锁操作。将 `deploy/ark` 下的 `omx.py`、`virtual_display.py`、`render.py`、`supervisor.py` 与 `local_android.py` 配套安装到面板程序目录，保留 root 属主。在管理器目录用 `patch --dry-run --fuzz=0 -p0` 核对 `omx/manager.patch` 后再应用。将三个板外产物放到目标实例目录下的 `omx/`，设置该实例的 `OMX_DIR` 为此绝对路径、`OMX_SOCKET_DIR` 为管理器同级的 `stream/omx`（root 创建、0711，只有编码套接字），在 `COMPOSE_FILE` 的 `compose.preload.yaml` 前插入生成的 `compose.omx.yaml` 的绝对路径。不要挂载其他控制套接字，不开放网络端口。
+
+在原项目名和环境下对比 `docker compose config`：只应增加三个只读挂载和 `androidboot.use_redroid_omx=1`。核实外置盘、运行时和本地镜像未变后执行 `docker compose up --no-start --pull never --no-build android`，再启动实例和面板。重启面板会关闭临时 ADB 放行，需管理员重新开启。仅撤销单台硬编时，停机持锁，移除该实例的 `OMX_DIR`、`OMX_SOCKET_DIR` 和 `COMPOSE_FILE` 中的硬编覆盖项，核对差异后按同样命令重建；不要删除数据卷。多实例推广后不得只撤下仍被其他实例依赖的服务端。
+
 ## 运行依赖和配置
 
 - 先将各实例与模板的显示库升级为支持 `<III` 小端 `0x80000000 | 宽、高、Hz` 请求和 `0xc0000000 | 宽` 同模式重新枚举、回 ASCII `2` 的 `redroid-hwc`，在停机和持锁状态下原子替换挂载源，再启动容器。旧组件只回 `1`，不能用于本版本。安卓 12 如果物理模式已变但调度器仍为旧周期，会在 1 秒后尝试一次重新枚举，再核对实际调度周期。

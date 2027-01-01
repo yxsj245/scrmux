@@ -1,6 +1,6 @@
 """受管安卓：空闲降载与按设备关机；多屏共用一张 RGA 画布和一个 MPP 会话。"""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import fcntl
 import importlib
 import json
@@ -107,6 +107,55 @@ def restore(mode, boot):
         mpp.set_mode(mode, *mpp.low_mode(boot))
     except FAILURES as exc:
         print(f'预览退出降载失败：{exc}，由空闲巡检重试', file=sys.stderr)
+
+
+def pid_namespace(path):
+    # PID 名称空间由内核在进程创建时固定，容器内无法改写，不能拿容器可写的文件或参数充当凭据。
+    info = os.stat(path)
+    return info.st_dev, info.st_ino
+
+
+@contextmanager
+def encoder_display(base, peer_pid):
+    """ADB 硬编采集：核对来源属于哪个受管实例，独占其采集锁并只恢复启动刷新率，退出交给空闲巡检降档。"""
+    if type(peer_pid) is not int or peer_pid <= 0:
+        raise ValueError('采集进程标识无效，已拒绝调整显示')
+    try:
+        peer = pid_namespace(f'/proc/{peer_pid}/ns/pid')
+    except OSError:
+        raise ValueError('采集进程已退出或不可见，请重新连接后重试') from None
+    with instances(base) as devices:
+        matches = []
+        for name, cid, ipc in devices.values():
+            try:
+                if pid_namespace(ipc.parents[1] / 'ns' / 'pid') == peer:
+                    matches.append((name, cid, ipc))
+            except OSError:
+                continue
+        if len(matches) != 1:
+            raise ValueError('采集进程不属于唯一受管安卓实例，已拒绝调整显示')
+        name, cid, ipc = matches[0]
+        lock_path = base / name / '.stream.lock'
+        try:
+            lock = mpp.stream_lock(lock_path, deadline=time.monotonic() + 3)
+        except BlockingIOError:
+            raise RuntimeError('实例正在串流或切换显示，请退出其它采集后重试') from None
+        try:
+            os.utime(lock)
+            mode = str(ipc / 'hwc-mode.sock')
+            boot = check_display(cid)
+            # 只提刷新率，分辨率沿用当前物理尺寸；改尺寸会让安卓编码器重建，采集端反复重连。
+            target = mpp.display_geometry(cid, wake=True)[5]
+            mpp.set_mode(mode, target, boot[1])
+            mpp.wait_mode(cid, target, boot[1], mode_socket=mode)
+            print(f'{name} ADB 硬编采集：保持当前物理尺寸 {target[0]}×{target[1]}，'
+                  f'恢复启动刷新率 {boot[1]} Hz', file=sys.stderr)
+            yield cid
+            print(f'{name} ADB 硬编采集结束，由空闲巡检降档', file=sys.stderr)
+        finally:
+            with suppress(OSError):
+                os.utime(lock)
+            os.close(lock)
 
 
 def prepare(cid, ipc, cleanup):

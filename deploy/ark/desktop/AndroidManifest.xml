@@ -1,0 +1,12 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.scrmux.desktop">
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+    <application android:allowBackup="false" android:label="副屏应用" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity android:name=".Desktop" android:exported="true" android:permission="android.permission.DUMP"
+            android:excludeFromRecents="true" android:resizeableActivity="true" android:windowSoftInputMode="stateAlwaysHidden|adjustResize" />
+    </application>
+</manifest>
