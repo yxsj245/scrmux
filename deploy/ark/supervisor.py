@@ -34,6 +34,7 @@ DEVNULL = asyncio.subprocess.DEVNULL
 log = logging.getLogger('scrmux-ark')
 SERVICE_UID = SERVICE_GID = -1
 video_procs: set[asyncio.subprocess.Process] = set()
+video_start = asyncio.Lock()
 
 def child_env(home: str, path: str) -> dict[str, str]:
     env = os.environ.copy()
@@ -137,20 +138,21 @@ async def accept_loop(listener: socket.socket, mosaic=False) -> None:
     loop = asyncio.get_running_loop()
     while True:
         client, _ = await loop.sock_accept(listener)
-        client.setblocking(True)
-        if len(video_procs) >= 2:
-            client.close()
-            log.warning('硬编接口并发连接已达上限 2，拒绝新连接')
-            continue
-        command = [str(VENV), '-EsBu', str(RENDER), 'mosaic'] if mosaic else ['/bin/bash', str(VIDEO)]
-        proc = await asyncio.create_subprocess_exec(
-            *command, stdin=client.fileno(), stdout=client.fileno(),
-            stderr=None, env=child_env(str(ROOT), ROOT_PATH) | {'REDROID_WEB_REFRESH': '1'},
-            cwd=str(ROOT), start_new_session=True,
-        )
-        client.close()
-        video_procs.add(proc)
-        asyncio.create_task(reap_video(proc))
+        with client:
+            client.setblocking(True)
+            # 单机与拼屏共用最后一个名额，创建子进程会让出事件循环，须登记后再放行。
+            async with video_start:
+                if len(video_procs) >= 2:
+                    log.warning('硬编接口并发连接已达上限 2，拒绝新连接')
+                    continue
+                command = [str(VENV), '-EsBu', str(RENDER), 'mosaic'] if mosaic else ['/bin/bash', str(VIDEO)]
+                proc = await asyncio.create_subprocess_exec(
+                    *command, stdin=client.fileno(), stdout=client.fileno(),
+                    stderr=None, env=child_env(str(ROOT), ROOT_PATH) | {'REDROID_WEB_REFRESH': '1'},
+                    cwd=str(ROOT), start_new_session=True,
+                )
+                video_procs.add(proc)
+                asyncio.create_task(reap_video(proc))
 
 
 async def connect_loop() -> None:

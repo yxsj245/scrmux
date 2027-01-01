@@ -1,6 +1,6 @@
 """板端：用 rockchip-rga 的 V4L2 M2M 把线性 RGBA DMA-BUF 缩放、旋转后拼到同一张画布。
 
-画布是 /dev/dma_heap/system 上清零的线性 AR24 DMA-BUF，可直接交 MPP 硬编。
+画布是清零的线性 AR24 DMA-BUF，优先使用本板低地址 CMA，可直接交 MPP 硬编。
 本机驱动只接受 MPLANE，bytesperline 固定为 width*4，宽高 34 至 8192，旋转为顺时针
 四分之一圈；不做 alpha 混合，blit 原样覆盖目标矩形，返回时硬件已写完画布。
 """
@@ -12,7 +12,7 @@ from pathlib import Path
 import select
 import struct
 
-HEAP = '/dev/dma_heap/system'
+HEAPS = ('/dev/dma_heap/default_cma_region', '/dev/dma_heap/system')
 _CAPTURE, _OUTPUT, _DMABUF = 9, 10, 4
 _CROP, _COMPOSE = 0, 0x100
 _ROTATE = 0x00980922
@@ -77,16 +77,17 @@ def _stream(fd, request, type_, step):
 
 
 def _alloc(size):
-    try:
-        heap = os.open(HEAP, os.O_RDWR | os.O_CLOEXEC)
-    except OSError as exc:
-        raise RuntimeError(f'打开 DMA heap {HEAP} 失败：{exc.strerror}（errno {exc.errno}）') from exc
-    try:
-        alloc = _Alloc(len=size, fd_flags=os.O_RDWR | os.O_CLOEXEC)
-        _ioctl(heap, _ALLOC, alloc, '分配 DMA-BUF')
-        return alloc.fd, alloc.len
-    finally:
-        os.close(heap)
+    # 本板 RGA 无法映射部分高地址大段；默认 CMA 在 4 GiB 以下，但空间有限。
+    errors = []
+    for path in HEAPS:
+        try:
+            with open(path, 'r+b', buffering=0) as heap:
+                alloc = _Alloc(len=size, fd_flags=os.O_RDWR | os.O_CLOEXEC)
+                fcntl.ioctl(heap, _ALLOC, alloc)
+                return alloc.fd, alloc.len
+        except OSError as exc:
+            errors.append(f'{path}：{exc.strerror}（errno {exc.errno}）')
+    raise RuntimeError(f'分配 {size} 字节 DMA-BUF 失败，{"；".join(errors)}，请检查设备权限和可用内存后重试')
 
 
 class Canvas:

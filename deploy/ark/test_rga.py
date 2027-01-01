@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import struct
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('rga', Path(__file__).with_name('rga.py'))
 rga = importlib.util.module_from_spec(spec)
@@ -15,7 +16,7 @@ RED, GREEN, BLUE, WHITE = (255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255), 
 
 
 def has_board():
-    if not os.path.exists('/dev/dma_heap/system'):
+    if not any(os.path.exists(path) for path in rga.HEAPS):
         return False
     try:
         rga.device()
@@ -69,6 +70,17 @@ def quads(width, height):
 
 
 class ValidationTest(unittest.TestCase):
+    def test_heap_fallback(self):
+        def allocate(heap, request, alloc):
+            if opened.call_count == 1:
+                raise OSError(12, '内存不足')
+            alloc.fd = 42
+
+        with patch('builtins.open') as opened, patch.object(fcntl, 'ioctl', allocate):
+            self.assertEqual(rga._alloc(4096), (42, 4096))
+        self.assertEqual([c.args[0] for c in opened.call_args_list],
+                         ['/dev/dma_heap/default_cma_region', '/dev/dma_heap/system'])
+
     def canvas(self):
         canvas = rga.Canvas.__new__(rga.Canvas)
         canvas.width, canvas.height, canvas.stride, canvas.size, canvas.fd = 320, 240, 1280, 1280 * 240, -1
@@ -95,7 +107,7 @@ class ValidationTest(unittest.TestCase):
             self.canvas().blit(0, 64, 48, 256, 0, 0, 0, 64, 48)
 
 
-@unittest.skipUnless(BOARD, '需要 rockchip-rga 设备与 /dev/dma_heap/system')
+@unittest.skipUnless(BOARD, '需要 rockchip-rga 设备与 DMA heap')
 class BoardTest(unittest.TestCase):
     def test_canvas_zeroed_and_layout(self):
         with rga.Canvas(64, 40) as cv:

@@ -48,7 +48,7 @@ ReadWritePaths=/opt/scrmux/data /opt/redroid -@DATA_ROOT@
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_KILL CAP_SETGID CAP_SETUID CAP_SYS_MODULE CAP_SYS_PTRACE
 
 # PrivateDevices 会隐藏 MPP 和 DMA heap；改用白名单只放行硬件编码需要的设备组。
-# redroid-mpp.py 直接打开 /dev/dma_heap/system，MPP 库打开 /dev/mpp_service；
+# RGA 画布优先使用默认 CMA，分配失败时用 system；MPP 库打开 /dev/mpp_service；
 # /dev/mpp_service 为 root:a588 0660，scrmux 用户本身无权打开。
 DevicePolicy=closed
 DeviceAllow=/dev/null rw
