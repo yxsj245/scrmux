@@ -45,6 +45,7 @@ type WebMaster struct {
 
 	configStore         *config.Store
 	router              *gin.Engine
+	mobilePairs         mobilePairStore
 	devicesConnected    map[string]db.DeviceInfo
 	devicesDiscovered   map[string]db.DeviceInfo
 	devicesDiscoveredMu sync.RWMutex
@@ -163,6 +164,14 @@ func (wm *WebMaster) registerPublicRoutes(r *gin.Engine) {
 			passkey.POST("/begin", wm.handlePasskeyLoginBegin)
 			passkey.POST("/finish", wm.handlePasskeyLoginFinish)
 		}
+
+		// 移动客户端公开接口（无需登录态）
+		mobilePublic := publicAPI.Group("/mobile")
+		{
+			mobilePublic.GET("/hello", wm.handleMobileHello)
+			mobilePublic.POST("/login", wm.handleMobileLogin)
+			mobilePublic.POST("/pair/exchange", wm.handleMobilePairExchange)
+		}
 	}
 }
 
@@ -208,6 +217,14 @@ func (wm *WebMaster) registerAPIRoutes(api *gin.RouterGroup) {
 		device.GET("/streaming/status", wm.handleDeviceStreamingStatus)
 		// 后续预留：设备串流开始/结束实时通知 WebSocket
 		// device.GET("/events", wm.handleDeviceEventsWS)
+	}
+
+	// 移动客户端接口（需要登录态，支持 Bearer Token；Demo 模式同样可用）
+	mobile := api.Group("/mobile")
+	{
+		mobile.GET("/bootstrap", wm.handleMobileBootstrap)
+		mobile.POST("/pair/code", wm.handleMobilePairCode)
+		mobile.GET("/device/:uuid", wm.handleMobileDeviceInfo)
 	}
 
 	if consts.DEMO_MODE {

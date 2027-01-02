@@ -175,7 +175,7 @@ func (wm *WebMaster) handleScreenWS(c *gin.Context) {
 	media_meta := wm.Nexus.GetRemoteMediaMeta(remoteUUID)
 	log.Printf("Remote Capabilities: %+v", capabilities)
 	log.Printf("Remote Media Meta: %+v", media_meta)
-	conn.WriteJSON(map[string]any{"status": "incomplete", "capabilities": capabilities, "permission": viewSession.Permission})
+	conn.WriteJSON(map[string]any{"status": "incomplete", "capabilities": capabilities, "permission": viewSession.Permission, "media_meta": media_meta})
 	err = wm.Nexus.BindViewSessionToRemote(viewSession.SessionID, remoteUUID)
 	if err != nil {
 		log.Println("Failed to bind view session to remote:", err)

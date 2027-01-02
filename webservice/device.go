@@ -1,6 +1,7 @@
 package webservice
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net"
@@ -35,6 +36,18 @@ type deviceView struct {
 }
 
 func (wm *WebMaster) handleListDevices(c *gin.Context) {
+	views, err := wm.collectDeviceViews(c.Request.Context(), c.GetString("role"), c.GetString("userid"))
+	if err != nil {
+		log.Printf("[device-list] collect devices failed: %v", err)
+		c.JSON(500, gin.H{"error": "Internal server error"})
+		return
+	}
+	c.JSON(200, gin.H{"devices": views})
+}
+
+// collectDeviceViews 刷新设备发现结果并按角色过滤，返回设备列表视图。
+// 普通用户（viewer）只会看到分配给自己的设备。
+func (wm *WebMaster) collectDeviceViews(ctx context.Context, role, userID string) ([]deviceView, error) {
 	if consts.DEMO_MODE {
 		demoDevice := demo.GetDemoDevice()
 		exist, _ := db.DeviceExistsByUUID(consts.DB, demoDevice.GetDeviceUUID())
@@ -49,8 +62,7 @@ func (wm *WebMaster) handleListDevices(c *gin.Context) {
 			DevicePairing:      "paired",
 			DeviceStreaming:    true,
 		}
-		c.JSON(200, gin.H{"devices": []deviceView{view}})
-		return
+		return []deviceView{view}, nil
 	}
 
 	androidDevices, androidErr := scrcpy.GetDevices()
@@ -93,14 +105,13 @@ func (wm *WebMaster) handleListDevices(c *gin.Context) {
 	for i := range discovered {
 		normalizeDeviceAddress(&discovered[i])
 	}
-	if c.GetString("role") == "admin" {
+	if role == "admin" {
 		wm.devicesDiscoveredMu.Lock()
 		for _, found := range discovered {
 			if err := wm.registerDevice(found); err != nil {
 				wm.devicesDiscoveredMu.Unlock()
 				log.Printf("[device-list] Failed to register device: %v", err)
-				c.JSON(500, gin.H{"error": "Internal server error"})
-				return
+				return nil, err
 			}
 		}
 		wm.devicesDiscoveredMu.Unlock()
@@ -108,14 +119,12 @@ func (wm *WebMaster) handleListDevices(c *gin.Context) {
 	records, err := db.QueryAllDevices(consts.DB)
 	if err != nil {
 		log.Printf("Error querying all devices: %v", err)
-		c.JSON(500, gin.H{"error": "Internal server error"})
-		return
+		return nil, err
 	}
-	if c.GetString("role") == "viewer" {
-		allowed, err := assignedDevices(c.Request.Context(), c.GetString("userid"))
+	if role == "viewer" {
+		allowed, err := assignedDevices(ctx, userID)
 		if err != nil {
-			userManagementError(c, "读取授权设备", err)
-			return
+			return nil, err
 		}
 		filtered := records[:0]
 		for _, record := range records {
@@ -126,9 +135,9 @@ func (wm *WebMaster) handleListDevices(c *gin.Context) {
 		records = filtered
 	}
 	views := buildDeviceViews(records, discovered, adbStates, androidErr, linuxErr, rockchipErr, vncErr)
-	if err := updateGameStreamStatuses(c.Request.Context(), views); err != nil {
+	if err := updateGameStreamStatuses(ctx, views); err != nil {
 		log.Printf("[device-list] GameStream status check interrupted: %v", err)
-		return
+		return nil, err
 	}
 	var local map[string]localAndroidDevice
 	for i := range views {
@@ -136,7 +145,7 @@ func (wm *WebMaster) handleListDevices(c *gin.Context) {
 		if views[i].ArkAdaptive && local == nil {
 			local = make(map[string]localAndroidDevice)
 			var reply localAndroidListReply
-			if localAndroidExchange(c.Request.Context(), localAndroidRequest{Action: "list"}, &reply) == nil && reply.Error == "" {
+			if localAndroidExchange(ctx, localAndroidRequest{Action: "list"}, &reply) == nil && reply.Error == "" {
 				for _, device := range reply.Devices {
 					if device.Registered && device.Reason == "" {
 						local[fmt.Sprintf("127.0.0.1:%d", device.Port)] = device
@@ -154,7 +163,7 @@ func (wm *WebMaster) handleListDevices(c *gin.Context) {
 			views[i].DeviceStreamConfig = publicStreamConfig(cfg)
 		}
 	}
-	c.JSON(200, gin.H{"devices": views})
+	return views, nil
 }
 
 func buildDeviceViews(records, discovered []db.DeviceInfo, adbStates map[string]string, androidErr, linuxErr, rockchipErr, vncErr error) []deviceView {
