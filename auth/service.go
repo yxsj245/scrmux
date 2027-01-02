@@ -110,8 +110,8 @@ func (s *Service) SetupAdmin(username, password string) error {
 	return tx.Commit()
 }
 
-// Login 验证密码并按账户角色签发令牌。
-func (s *Service) Login(username, password string) (string, error) {
+// LoginWithUser 验证密码并返回令牌、账户 ID 与实际角色。
+func (s *Service) LoginWithUser(username, password string) (string, int, string, error) {
 	var hash, role string
 	var id int
 	var version int64
@@ -121,17 +121,46 @@ func (s *Service) Login(username, password string) (string, error) {
 		WHERE u.username = ? AND u.role IN ('admin', 'viewer') AND s.password_enabled = 1`, username).Scan(&hash, &id, &role, &version)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return "", ErrInvalidCredentials
+			return "", 0, "", ErrInvalidCredentials
 		}
-		return "", err
+		return "", 0, "", err
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)); err != nil {
 		if errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
-			return "", ErrInvalidCredentials
+			return "", 0, "", ErrInvalidCredentials
 		}
-		return "", err
+		return "", 0, "", err
 	}
-	return s.signJWT(id, role, username, "password", version, 7*24*time.Hour)
+	token, err := s.signJWT(id, role, username, "password", version, 7*24*time.Hour)
+	if err != nil {
+		return "", 0, "", err
+	}
+	return token, id, role, nil
+}
+
+// Login 验证密码并按账户角色签发令牌。
+func (s *Service) Login(username, password string) (string, error) {
+	token, _, _, err := s.LoginWithUser(username, password)
+	return token, err
+}
+
+// IssueTokenForUser signs a 7-day JWT for an existing user without a password
+// challenge. Used by trusted server-side flows such as mobile pairing.
+func (s *Service) IssueTokenForUser(id int, username, loginMethod string) (string, int64, string, error) {
+	var role string
+	var version int64
+	err := consts.DB.QueryRow(`SELECT u.role, COALESCE(v.version, 0) FROM users u
+		LEFT JOIN auth_token_versions v ON v.user_id = u.id
+		WHERE u.id = ? AND u.username = ? AND u.role IN ('admin', 'viewer')`, id, username).Scan(&role, &version)
+	if err != nil {
+		return "", 0, "", err
+	}
+	ttl := 7 * 24 * time.Hour
+	token, err := s.signJWT(id, role, username, loginMethod, version, ttl)
+	if err != nil {
+		return "", 0, "", err
+	}
+	return token, int64(ttl / time.Second), role, nil
 }
 
 func (s *Service) LoginWithPasskey(id int, username string) (string, error) {

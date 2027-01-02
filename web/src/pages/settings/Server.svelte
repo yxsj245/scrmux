@@ -9,10 +9,82 @@
     import { app } from "../../lib/stores/app.svelte";
     import { i18n } from "../../lib/stores/i18n.svelte";
     import { toast } from "../../lib/stores/toast.svelte";
+    import { authedFetch } from "../../lib/api/http";
 
     let loading = $state(true);
     let loadError = $state("");
     let config = $state<ServerConfig | null>(null);
+
+    // 移动端 App 一次性配对码
+    interface MobilePairCode {
+        code: string;
+        expires_in: number;
+        expires_at: number;
+        server_url: string;
+        qr_payload: string;
+        qr_data_url: string;
+    }
+    let pairLoading = $state(false);
+    let pairError = $state("");
+    let pairData = $state<MobilePairCode | null>(null);
+    let pairRemaining = $state(0);
+    let pairTimer: ReturnType<typeof setInterval> | null = null;
+
+    function stopPairTimer() {
+        if (pairTimer !== null) {
+            clearInterval(pairTimer);
+            pairTimer = null;
+        }
+    }
+
+    function startPairTimer(expiresAt: number) {
+        stopPairTimer();
+        const tick = () => {
+            const left = Math.max(0, expiresAt - Math.floor(Date.now() / 1000));
+            pairRemaining = left;
+            if (left <= 0) stopPairTimer();
+        };
+        tick();
+        pairTimer = setInterval(tick, 1000);
+    }
+
+    async function generatePairCode() {
+        if (pairLoading) return;
+        pairLoading = true;
+        pairError = "";
+        try {
+            const res = await authedFetch("/api/mobile/pair/code", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: "{}",
+            });
+            const body = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                throw new Error(
+                    typeof body.error === "string"
+                        ? body.error
+                        : `HTTP ${res.status}`,
+                );
+            }
+            pairData = body as MobilePairCode;
+            startPairTimer(pairData.expires_at);
+        } catch (err) {
+            pairError = err instanceof Error ? err.message : String(err);
+        } finally {
+            pairLoading = false;
+        }
+    }
+
+    async function copyPairText(text: string) {
+        try {
+            await navigator.clipboard.writeText(text);
+            toast.show(i18n.t("server.copied"), "success");
+        } catch {
+            toast.show(i18n.t("server.copy_failed"), "error");
+        }
+    }
+
+    $effect(() => () => stopPairTimer());
 
     // PIN 与受信任 IP
     let pinInput = $state("");
@@ -405,6 +477,80 @@
                     </span>
                 </div>
             </div>
+        </div>
+
+        <!-- 1.5 手机 App 扫码配对 -->
+        <div class="card">
+            <div class="row">
+                <div>
+                    <h2>{i18n.t("server.mobile_title")}</h2>
+                    <p class="row-desc">{i18n.t("server.mobile_desc")}</p>
+                </div>
+                <button
+                    type="button"
+                    class="btn-primary"
+                    disabled={pairLoading}
+                    onclick={generatePairCode}
+                >
+                    {pairLoading
+                        ? i18n.t("server.mobile_generating")
+                        : pairData
+                          ? i18n.t("server.mobile_regenerate")
+                          : i18n.t("server.mobile_generate")}
+                </button>
+            </div>
+            {#if pairError}
+                <p class="err-text">{pairError}</p>
+            {/if}
+            {#if pairData}
+                <div class="pair-box">
+                    {#if pairData.qr_data_url}
+                        <img
+                            class="pair-qr"
+                            src={pairData.qr_data_url}
+                            alt={i18n.t("server.mobile_qr_alt")}
+                        />
+                    {/if}
+                    <div class="pair-info">
+                        <div class="kv">
+                            <span class="k">{i18n.t("server.mobile_code")}</span>
+                            <span class="v mono">{pairData.code}</span>
+                        </div>
+                        <div class="kv">
+                            <span class="k">{i18n.t("server.mobile_server")}</span>
+                            <span class="v mono">{pairData.server_url}</span>
+                        </div>
+                        <div class="kv">
+                            <span class="k">{i18n.t("server.mobile_validity")}</span>
+                            <span class="v">
+                                {pairRemaining > 0
+                                    ? `${pairRemaining}s`
+                                    : i18n.t("server.mobile_expired")}
+                            </span>
+                        </div>
+                        <p class="row-desc">{i18n.t("server.mobile_steps")}</p>
+                        <div class="actions-left">
+                            <button
+                                type="button"
+                                class="btn-secondary"
+                                onclick={() =>
+                                    pairData &&
+                                    copyPairText(pairData.qr_payload)}
+                            >
+                                {i18n.t("server.mobile_copy_link")}
+                            </button>
+                            <button
+                                type="button"
+                                class="btn-secondary"
+                                onclick={() =>
+                                    pairData && copyPairText(pairData.code)}
+                            >
+                                {i18n.t("server.mobile_copy_code")}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            {/if}
         </div>
 
         <!-- 2. 局域网 PIN 与受信任 IP -->
@@ -855,6 +1001,28 @@
         }
     }
 
+    .pair-box {
+        display: flex;
+        gap: 16px;
+        align-items: flex-start;
+        flex-wrap: wrap;
+    }
+    .pair-qr {
+        width: 168px;
+        height: 168px;
+        border-radius: 12px;
+        background: #fff;
+        padding: 8px;
+        box-sizing: border-box;
+        flex-shrink: 0;
+    }
+    .pair-info {
+        flex: 1;
+        min-width: 220px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+    }
     .kv-grid {
         display: flex;
         flex-direction: column;
